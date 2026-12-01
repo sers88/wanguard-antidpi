@@ -64,6 +64,8 @@ var state = {
 	checkError: null,   /* rpc failure of the last check run */
 	checkBusy: false,
 	applyBusy: false,
+	lastApplyNotice: null, /* DOM node of the current apply banner (#97):
+	                           the next apply drops the previous one */
 	discardBusy: false,
 	configChanged: false, /* a config-change cycle just committed/reverted - the
 	                           next update() rebuilds the editor tabs too (their
@@ -753,7 +755,7 @@ function buildPendingBar(p) {
 			}, [ _('Discard') ]),
 			E('button', {
 				'class': 'btn cbi-button cbi-button-action',
-				'click': ui.createHandlerFn(null, reviewApply),
+				'click': ui.createHandlerFn(null, function() { reviewApply(true); }),
 				'disabled': state.applyBusy ? '' : null
 			}, [ _('Review & Apply') ])
 		])
@@ -794,7 +796,32 @@ function discardPending() {
  * config only - proven in the container: a staged delta is invisible to the
  * render), then run the idempotent #77 apply. uci.apply(5) is the luci-app-
  * wanguard idiom (rollback window + client-driven confirm). */
-function reviewApply() {
+/* #97: apply banners must not stack. The fresh apply notice drops the
+ * previous one from the page first; notifications of other flows are
+ * untouched. In the real LuCI DOM the passed node lives inside a
+ * div.alert-message - walk up to it and remove it (defensive no-op when
+ * the node is detached or the host lacks closest()). */
+function dropPrevApplyNotice() {
+	var prev = state.lastApplyNotice;
+	state.lastApplyNotice = null;
+	if (!prev || typeof prev.closest !== 'function') return;
+	var box = prev.closest('.alert-message');
+	if (box && box.parentNode) box.parentNode.removeChild(box);
+}
+
+function reviewApply(fromBar) {
+	/* #97: no-op apply must not produce a vacuous banner. The tab apply
+	 * blocks are disabled while clean (their staging is client-side), so
+	 * only the pending-bar entry can run with nothing left on the router -
+	 * the render-to-poll staleness window. The bar click passes fromBar;
+	 * a zero count at click time means the deltas are gone: skip the
+	 * save/apply/CLI pipeline silently and just re-sync the surface
+	 * (the bar re-renders hidden). A null/degraded count proceeds. */
+	if (fromBar && state.status != null && state.status.pending != null &&
+			state.status.pending.count === 0) {
+		ui.changes.init();
+		return refresh().then(update);
+	}
 	state.busy = true;
 	state.applyBusy = true;
 	renderBody();
@@ -805,7 +832,9 @@ function reviewApply() {
 	}).then(function(res) {
 		state.applyBusy = false;
 		state.busy = false;
-		ui.addNotification(null, E('p', {}, [ applyNotice(res) ]), applySeverity(res));
+		dropPrevApplyNotice();
+		state.lastApplyNotice = E('p', {}, [ applyNotice(res) ]);
+		ui.addNotification(null, state.lastApplyNotice, applySeverity(res));
 		ui.changes.init();
 		state.configChanged = true;
 		domainsAfterConfigChange();
@@ -818,8 +847,10 @@ function reviewApply() {
 	}).catch(function(e) {
 		state.applyBusy = false;
 		state.busy = false;
-		ui.addNotification(null, E('p', {}, _('Applying the configuration failed (%s).')
-			.format((e && e.message) || 'error')), 'error');
+		dropPrevApplyNotice();
+		state.lastApplyNotice = E('p', {}, _('Applying the configuration failed (%s).')
+			.format((e && e.message) || 'error'));
+		ui.addNotification(null, state.lastApplyNotice, 'error');
 		return refresh().then(update);
 	});
 }

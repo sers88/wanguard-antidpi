@@ -87,8 +87,19 @@ function E(spec, attrs, children) {
 		tag: '#frag', attrs: {}, style: {}, children: [], listeners: {},
 		classList: { _s: {}, add(c) { this._s[c] = 1; }, remove(c) { delete this._s[c]; }, contains(c) { return !!this._s[c]; } },
 		addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
-		appendChild(c) { this.children.push(c); return c; },
-		insertBefore(n) { this.children.push(n); return n; },
+		appendChild(c) { if (c && typeof c === 'object') c.parentNode = this; this.children.push(c); return c; },
+		insertBefore(n) { if (n && typeof n === 'object') n.parentNode = this; this.children.push(n); return n; },
+		/* parent walk for the #97 apply-banner replacement (real dom.closest) */
+		closest(sel) {
+			const cls = String(sel).replace(/^\./, '');
+			let n = this;
+			while (n && typeof n === 'object') {
+				const k = (n.attrs && typeof n.attrs.class === 'string') ? n.attrs.class : '';
+				if (k.split(/\s+/).includes(cls)) return n;
+				n = n.parentNode;
+			}
+			return null;
+		},
 		setAttribute(k, v) { this.attrs[k] = '' + v; },
 		getAttribute(k) { return (k in this.attrs) ? this.attrs[k] : null; },
 		querySelector() { return null; }, querySelectorAll() { return []; },
@@ -359,7 +370,15 @@ const RPC = {
 };
 const UI = {
 	_notes: [],
-	addNotification(ctx, node, sev) { this._notes.push([ sev || '', flat(node) ]); },
+	/* fake notification area: each note lands in a div.alert-message wrapper;
+	 * removal goes through wrapper.parentNode.removeChild (#97 replacement) */
+	_boxes: [],
+	addNotification(ctx, node, sev) {
+		const box = E('div', { class: 'alert-message ' + (sev || '') }, [ node ]);
+		box.parentNode = { removeChild(c) { UI._boxes = UI._boxes.filter((b) => b !== c); } };
+		UI._boxes.push(box);
+		this._notes.push([ sev || '', flat(node) ]);
+	},
 	createHandlerFn(scope, fn) { return function() { return fn.apply(scope, arguments); }; },
 	changes: { init() { UI._changesInits++; } },
 	_changesInits: 0
@@ -617,6 +636,7 @@ suite('#80/#81 overview: strategy, tunnel, validation, pending bar', async () =>
 		return Promise.resolve({ code: 2, stdout: '', stderr: 'unexpected' });
 	};
 	UCI._applyImpl = () => Promise.resolve(0);
+	const baseBoxes = UI._boxes.filter((b) => flat(b).includes('Configuration applied')).length;
 	click(applyBtn);
 	ok('apply: busy during flight (poll skip guard)', ad.state.busy === true);
 	await tick();
@@ -627,6 +647,8 @@ suite('#80/#81 overview: strategy, tunnel, validation, pending bar', async () =>
 		applyExecuted.join(' ') === 'apply --json');
 	ok('apply: ok notification with steps', UI._notes.some((n) => n[0] === 'info' &&
 		n[1].includes('Configuration applied') && n[1].includes('engine:noop')));
+	ok('apply: single banner in the notification area (#97)',
+		UI._boxes.filter((b) => flat(b).includes('Configuration applied')).length === baseBoxes + 1);
 
 	/* -- apply PARTIAL and FAILED severities -- */
 	UI._notes.length = 0;
@@ -644,6 +666,9 @@ suite('#80/#81 overview: strategy, tunnel, validation, pending bar', async () =>
 	await tick();
 	ok('apply: PARTIAL notification is a warning', UI._notes.some((n) => n[0] === 'warning' &&
 		n[1].includes('Apply PARTIAL') && n[1].includes('kept-last-known')));
+	ok('apply: fresh banner replaced the previous one (no stacking, #97)',
+		UI._boxes.filter((b) => flat(b).includes('Apply PARTIAL')).length === 1 &&
+		UI._boxes.filter((b) => flat(b).includes('Configuration applied')).length === baseBoxes);
 
 	UI._notes.length = 0;
 	RPC.routes['file.exec'] = (cmd, args) => {
@@ -682,6 +707,28 @@ suite('#80/#81 overview: strategy, tunnel, validation, pending bar', async () =>
 	};
 	await ad.refresh(); ad.update();
 	ok('pending: bar hidden when count == 0', !texts().includes('Review configuration before applying'));
+
+	/* -- #97 no-op: stale bar click skips the empty pipeline -- */
+	let pendingCount = 2;
+	RPC.routes['file.exec'] = (cmd, args) => {
+		if (args[0] === 'status') return Promise.resolve({ code: 0,
+			stdout: STATUS({ pending: { count: pendingCount, sections: [ 'whitelist' ] } }), stderr: '' });
+		if (args[0] === 'engine-cmdline') return Promise.resolve({ code: 0, stdout: CMDLINE_OK, stderr: '' });
+		return Promise.resolve({ code: 2, stdout: '', stderr: 'unexpected' });
+	};
+	await ad.refresh(); ad.update();
+	const staleBtn = findButton(ad.state.bodyNode, 'Review & Apply');
+	ok('noop: bar visible before the race', staleBtn != null);
+	pendingCount = 0;
+	await ad.refresh();                 /* the truth (0) lands while the bar DOM is stale */
+	const savesBeforeNoop = UCI._saves;
+	UI._notes.length = 0;
+	click(staleBtn);
+	await tick();
+	await tick();
+	ok('noop: stale-bar click skipped the pipeline (no save, no banner)',
+		UCI._saves === savesBeforeNoop && UI._notes.length === 0);
+	ok('noop: bar hidden after the resync', !texts().includes('Review configuration before applying'));
 
 	/* -- strategy degradation: config does not render -- */
 	RPC.routes['file.exec'] = (cmd, args) => {
@@ -773,6 +820,9 @@ suite('#80/#81 overview: strategy, tunnel, validation, pending bar', async () =>
 	await tick();
 	ok('apply: commit failure = error notification (rollback)', UI._notes.some((n) => n[0] === 'error' &&
 		n[1].includes('Applying the configuration failed')));
+	ok('apply: failure banner replaced the stale apply banner (#97)',
+		UI._boxes.filter((b) => flat(b).includes('could not be parsed')).length === 0 &&
+		UI._boxes.filter((b) => flat(b).includes('Applying the configuration failed')).length === 1);
 	ok('apply: busy cleared after commit failure', ad.state.busy === false);
 
 	/* -- poll guard: busy tick skipped -- */
