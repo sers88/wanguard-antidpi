@@ -206,6 +206,23 @@ two-step confirmation - no silent overwrite. Policies can exempt
 incompatible origins from desync entirely (a `pass unmodified` policy
 outranks the catch-all strategy):
 
+Since #128 the drawer renders the library as **cards with filters**
+(protocol buttons and a symptom select - "a site does not open",
+"it opens, then stalls", ...): each card carries the summary, the
+symptoms, the risk and the exact words; "Use" applies the entry and
+stores a `preset` bookmark with the profile, so the drawer can show the
+origin - **from library** while the words still match the bookmarked
+entry, **modified** once they diverge (derived by comparing the words,
+never a stored flag), **custom** without a bookmark. The catalog is
+pulled on demand through `presets --json` when the drawer opens; on a
+CLI that predates the surface the drawer shows "library unavailable -
+update the package" and the tier-0 generic presets while the raw words
+editor keeps working. The words themselves live under the collapsed
+**Advanced: strategy words** editor (the library cards are the primary
+path), and every profile carries an optional free-form **note**
+(`profile.note`). The header "+ New profile" button jumps to the
+Profiles tab with the drawer already open.
+
 ![Policies tab - a bypass policy scoping the strategy](docs/screenshots/policies.png)
 
 The remaining tabs:
