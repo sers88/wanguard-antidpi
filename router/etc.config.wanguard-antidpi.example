@@ -139,9 +139,10 @@ config whitelist 'whitelist'
 #     global strategy; the policy stays validated loudly).
 # Order = `option priority` ascending (step 10 is the convention, the UI
 # renumbers). The per-list hostlist files are machine-managed by
-# `whitelist-refresh` (/usr/share/wanguard-antidpi/lists/<list>.hosts);
-# while any policy renders a block, the whitelist binding is ignored -
-# policies own their hostlists. Tunnel/proxy exclusions (the nft set and
+# `whitelist-refresh` (/usr/share/wanguard-antidpi/lists/<list>.hosts).
+# Whitelist mode composes (#125): the blocks keep their own per-list
+# hostlists and the catch-all carries whitelist.hosts - hosts outside both
+# lists pass unmodified. Tunnel/proxy exclusions (the nft set and
 # --ipset-exclude-ip) stay ABOVE every policy: only mihomo DIRECT traffic
 # is ever eligible. `device_group` is stored for future group targeting
 # and ignored by the current render (no client identity in the queue).

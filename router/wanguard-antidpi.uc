@@ -858,18 +858,18 @@ function engine_argv() {
 	}
 	// Policies (issue #86): ordered match -> action blocks BEFORE the global
 	// strategy catch-all (design §3; first match wins per nfqws2 profile
-	// semantics). Each block scopes itself with its own --hostlist, so the
-	// whitelist binding must NOT also constrain every block (whitelist mode
-	// IS the single-policy special case - design §3): with rendered policy
-	// blocks the whitelist binding is skipped loudly. A null render (no
-	// enabled policies) keeps the #70/#82 binding byte-identical.
+	// semantics). Each block scopes itself with its own --hostlist.
+	// Whitelist binding (issue #125): the binding SURVIVES policy blocks -
+	// it rides the catch-all segment only (emitted right after the --new
+	// that separates the last block, and after every catch-all-internal
+	// --new, per-profile binding). Policy lists win first-match for their
+	// hosts; the catch-all still desyncs whitelist hosts outside every
+	// policy list; hosts outside both pass unmodified again. With no
+	// rendered blocks the word sits before the strategy words - configs
+	// without policies keep the #70/#82 render byte-identical.
 	let pol = policy_render();
-	if (pol != null && length(pol.blocks) > 0 && src.enabled == '1')
-		warn('wanguard-antidpi: policy blocks render their own hostlists - the whitelist binding (' +
-			HOSTLIST + ') is IGNORED\n');
-	let wl_emit = (src.enabled == '1' && length(strategy) > 0 &&
-		(pol == null || length(pol.blocks) == 0));
-	if (wl_emit)
+	let wl_emit = (src.enabled == '1' && length(strategy) > 0);
+	if (wl_emit && (pol == null || length(pol.blocks) == 0))
 		push(a, '--hostlist=' + HOSTLIST);
 	// the policy blocks, then the catch-all, joined with --new separators.
 	// The FIRST block continues the base segment (base words carry no
@@ -890,8 +890,11 @@ function engine_argv() {
 	// strategy words verbatim: one word = one argv word (the shell word-split
 	// contract is gone with the ucode base)
 	for (let i = 0; i < length(strategy); i++) {
-		if (i == 0 && (pol != null && length(pol.blocks) > 0))
+		if (i == 0 && (pol != null && length(pol.blocks) > 0)) {
 			push(a, '--new');
+			if (wl_emit)
+				push(a, '--hostlist=' + HOSTLIST);
+		}
 		push(a, strategy[i]);
 		if (wl_emit && strategy[i] == '--new' && i + 1 < length(strategy))
 			push(a, '--hostlist=' + HOSTLIST);
@@ -2586,13 +2589,14 @@ function apply_engine_decision(file_changed) {
 			: { action: 'noop', reason: 'engine not running, no strategy words - nothing to start' };
 	if (!apply_argv_equal(old_argv, new_argv)) {
 		if (apply_argv_equal(apply_argv_without_hostlist(old_argv), apply_argv_without_hostlist(new_argv))) {
-			// ONLY the --hostlist words differ. With the fixed per-profile
-			// emission (a mode emits the word on every profile or on none)
-			// this is exactly the whitelist mode flip (#82) or a policy
-			// rebinding to a different list (#86): SIGHUP re-reads
-			// list file CONTENT but cannot add/drop the --hostlist binding
-			// of a live process (the argv is exec-time), so a flip MUST go
-			// through a restart (the AGENTS #70 memo contract).
+			// ONLY the --hostlist words differ. This is exactly the whitelist
+			// mode flip (#82), a policy rebinding to a different list (#86)
+			// or the #125 catch-all binding appearing/disappearing (the
+			// whitelist rides the catch-all segment while policy blocks keep
+			// their own lists): SIGHUP re-reads list file CONTENT but cannot
+			// add/drop the --hostlist binding of a live process (the argv is
+			// exec-time), so any such flip MUST go through a restart (the
+			// AGENTS #70 memo contract).
 			return { action: 'restart', reason: 'whitelist mode flipped - restart rebinds --hostlist (SIGHUP reloads file content only)' };
 		}
 		return { action: 'restart', reason: 'engine argv drifted (strategy/filters) - restart required' };

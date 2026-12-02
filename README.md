@@ -409,7 +409,9 @@ Semantics and guardrails:
   loudly instead of silently falling back to blanket desync.
 - The hostlist binds per engine profile: `--hostlist` is re-emitted after
   every `--new` strategy separator, so the whitelist constrains all profiles
-  of a multi-profile strategy.
+  of a multi-profile strategy (with policy blocks present it constrains the
+  catch-all profiles only - the blocks keep their own per-list hostlists,
+  see Policies).
 - Whitelist mode constrains the DESYNC only. The nft scope (scope mark, tcp/
   udp 443, connbytes, tunnel/local exclusions) is unchanged - the queue still
   sees the same packets, the engine passes non-whitelisted ones through
@@ -473,9 +475,14 @@ Semantics and guardrails:
   (`quic_initial` payload). For `strategy` policies the referenced profile's
   own `--filter-*`/`--payload` words are excluded from the block - one
   filter source per block.
-- While any policy renders a block, the whitelist binding (#70) is IGNORED
-  (warned on every render): the blocks own their per-list hostlists, and
-  whitelist mode is the single-policy special case of the same idea.
+- Whitelist mode composes with policies (issue #125): the blocks keep their
+  own per-list hostlists, and the catch-all profile ALSO carries the
+  whitelist hostlist (`--hostlist=whitelist.hosts`, emitted right after the
+  `--new` that separates the catch-all and after every catch-all-internal
+  `--new`). A host matched by a policy block follows that policy; a
+  whitelist host outside every policy list still desyncs via the catch-all;
+  a host outside both lists passes unmodified. Without policy blocks the
+  render stays byte-identical to the plain whitelist contract (#70/#82).
 - `whitelist-refresh` renders one hostlist file per referenced list
   (`/usr/share/wanguard-antidpi/lists/<list>.hosts`, deduped + sorted,
   0644). A missing file keeps the engine from starting (#70 contract); the

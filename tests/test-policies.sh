@@ -19,8 +19,8 @@
 #   - action=none: no block, but the policy stays validated loudly
 #   - validations die named: domainlist/profile refs, action value, proto
 #     tokens, empty proto; disabled policies skip validation (#84 precedent)
-#   - policies + whitelist mode: the whitelist binding is IGNORED (warn),
-#     each block carries its own per-list hostlist file
+#   - policies + whitelist mode: the binding rides the catch-all segment
+#     (#125), each block carries its own per-list hostlist file
 #   - whitelist-refresh writes lists/<sid>.hosts per referenced list
 #     (dedupe + sort + LF, 0644, verify-after-write)
 #
@@ -36,14 +36,18 @@
 #   [6]  action=none: no block; enabled none-policy still validated
 #   [7]  validations: bad list ref / bad profile ref / bad action / empty
 #        proto / unknown token die named; disabled bad policy is skipped
-#   [8]  policies + whitelist mode -> binding IGNORED (warn), argv carries
-#        the policy hostlists only
+#   [8]  policies + whitelist mode -> the binding SURVIVES: the catch-all
+#        segment carries whitelist.hosts (after its separating --new and
+#        after every catch-all-internal --new), blocks keep their own
+#        policy hostlists, no warn
 #   [9]  status --json: policies count, policy_sections fields, hostlists
 #   [10] live (NFQUEUE): 2 policies (bypass + strategy) -> engine starts,
 #        fetch flows, running argv carries both blocks
-#   [11] live send inventory (spike-75 §1.2 against the CLI-rendered argv):
-#        bypass-listed SNI passes the ClientHello UNMODIFIED (single
-#        segment), non-listed SNI is split by the catch-all desync
+#   [11] live send inventory (spike-75 §1.2 against the CLI-rendered argv),
+#        whitelist mode ON: bypass-listed SNI passes the ClientHello
+#        UNMODIFIED (single segment), whitelist-listed SNI is split by the
+#        catch-all desync, and a host outside BOTH lists passes unmodified
+#        again (the #125 binding scopes the catch-all)
 # set -eu
 
 CLI=/usr/bin/wanguard-antidpi
@@ -287,8 +291,8 @@ uci delete "$CONF.list_second"
 uci commit "$CONF"
 echo "VALIDATION-OK (refs/action/proto die named; disabled skips)"
 
-# ---- [8] policies + whitelist mode -> binding IGNORED ----
-echo "== [8] whitelist binding ignored under policy blocks"
+# ---- [8] policies + whitelist mode -> the binding rides the catch-all ----
+echo "== [8] whitelist binding survives policy blocks (the #125 catch-all scope)"
 add_pol pol_bypass 10 bypass list_media tcp ''
 uci set "$CONF.whitelist.enabled=1" 2>/dev/null || {
 	uci set "$CONF.whitelist=whitelist"
@@ -297,16 +301,34 @@ uci set "$CONF.whitelist.enabled=1" 2>/dev/null || {
 uci add_list "$CONF.whitelist.domains=legacy.example.org"
 uci commit "$CONF"
 "$CLI" whitelist-refresh >/dev/null
+# whitelist.hosts = the MERGED source set (#82): the legacy domain plus the
+# domainlist sections that exist at this point (list_media)
+printf '%s\n' 'legacy.example.org' 'media.example.org' 'video.example.net' > /tmp/wl-expected
+cmp -s "$BASE/whitelist.hosts" /tmp/wl-expected || \
+	fail "whitelist.hosts must hold the merged whitelist: $(cat "$BASE/whitelist.hosts")"
 RC=0
 MSG=$("$CLI" engine-cmdline 2>&1 >/dev/null) || RC=$?
-[ "$RC" = "0" ] || fail "policies + whitelist must render (ignored binding), got rc=$RC"
-printf '%s\n' "$MSG" | grep -q "IGNORED" || fail "the ignored whitelist binding must warn"
+[ "$RC" = "0" ] || fail "policies + whitelist must render (binding on the catch-all), got rc=$RC"
+[ -z "$MSG" ] || fail "the render must not warn anymore (binding is live), got: $MSG"
 has "--hostlist=$BASE/lists/list_media.hosts"
-lacks "--hostlist=$BASE/whitelist.hosts"
+has "--hostlist=$BASE/whitelist.hosts"
+# layout: base(5) + bypass block(3) + --new + whitelist binding + prof_a(3)
+# + --new + whitelist binding + prof_b(3) = 18. The binding starts the
+# catch-all segment (right after the --new that separates the last policy
+# block) and repeats after every catch-all-internal --new (per-profile
+# binding); the policy block keeps its own list file at the same position.
+[ "$(wc_lines)" = "18" ] || fail "expected 18 argv lines (5 base + 3 bypass + --new + wl + 3 prof_a + --new + wl + 3 prof_b), got $(wc_lines)"
+[ "$(nth 6)" = "--filter-tcp=443" ] || fail "bypass block proto filter misplaced: $(nth 6)"
+[ "$(nth 8)" = "--hostlist=$BASE/lists/list_media.hosts" ] || fail "the policy block must keep its own list file: $(nth 8)"
+[ "$(nth 9)" = "--new" ] || fail "expected --new before the catch-all, got: $(nth 9)"
+[ "$(nth 10)" = "--hostlist=$BASE/whitelist.hosts" ] || fail "the whitelist binding must start the catch-all segment: $(nth 10)"
+[ "$(nth 14)" = "--new" ] || fail "expected the catch-all-internal --new, got: $(nth 14)"
+[ "$(nth 15)" = "--hostlist=$BASE/whitelist.hosts" ] || fail "the binding must repeat after the catch-all-internal --new: $(nth 15)"
+[ "$(words | grep -c -- '--hostlist=')" = "3" ] || fail "expected 3 --hostlist words (policy file + the whitelist on each catch-all profile)"
 # back to blanket
 uci set "$CONF.whitelist.enabled=0"
 uci commit "$CONF"
-echo "WHITELIST-IGNORED-OK (policy blocks own their hostlists, the binding warns and skips)"
+echo "WHITELIST-BINDING-OK (blocks own their hostlists, the catch-all carries whitelist.hosts)"
 
 # ---- [8b] device_group refs (issue #104, spike-95 phase D) ----
 echo "== [8b] device_group: --filter-mark targeting"
@@ -472,13 +494,24 @@ table inet policies86 {
 	}
 }
 NFT
-# the policy list for the inventory: bypass.example passes, the catch-all
-# profile (prof_a via the profiles render) splits everything else
+# the policy list for the inventory: bypass.example passes, the whitelist
+# carries desync.example (the catch-all splits it via the #125 binding),
+# everything else passes unmodified
 uci delete "$CONF.list_media.domains" 2>/dev/null || :
 uci add_list "$CONF.list_media.domains=bypass.example"
+uci set "$CONF.whitelist.enabled=1" 2>/dev/null || {
+	uci set "$CONF.whitelist=whitelist"
+	uci set "$CONF.whitelist.enabled=1"
+}
+uci add_list "$CONF.whitelist.domains=desync.example"
 uci commit "$CONF"
 "$CLI" whitelist-refresh >/dev/null
 grep -qx 'bypass.example' "$LF" || fail "inventory list must hold bypass.example only: $(cat "$LF")"
+# whitelist.hosts = the merged source set: the whitelist domain plus every
+# domainlist section (list_media with bypass.example, list_split); the
+# behavioral probes below only need desync.example to be in it
+grep -qx 'desync.example' "$BASE/whitelist.hosts" || \
+	fail "whitelist.hosts must carry desync.example: $(cat "$BASE/whitelist.hosts")"
 set -- $("$CLI" engine-cmdline)
 prog=$1
 shift
@@ -501,19 +534,30 @@ inv_probe() { # inv_probe <sni> - CH data-packet lengths client->sink
 }
 BYPASS_LEN=$(inv_probe bypass.example | grep -v '^0$' | head -1)
 DESYNC_LEN=$(inv_probe desync.example | grep -v '^0$' | head -1)
+NEUTRAL_LEN=$(inv_probe neutral.example | grep -v '^0$' | head -1)
 BYPASS_N=$(inv_probe bypass.example | grep -vc '^0$' || true)
 DESYNC_N=$(inv_probe desync.example | grep -vc '^0$' || true)
-echo "first data packet: bypass=$BYPASS_LEN desync=$DESYNC_LEN; data packets: bypass=$BYPASS_N desync=$DESYNC_N"
+NEUTRAL_N=$(inv_probe neutral.example | grep -vc '^0$' || true)
+echo "first data packet: bypass=$BYPASS_LEN desync=$DESYNC_LEN neutral=$NEUTRAL_LEN; data packets: bypass=$BYPASS_N desync=$DESYNC_N neutral=$NEUTRAL_N"
 grep -q "Cipher is" /tmp/sc-bypass.example.out || fail "bypass session did not complete the TLS handshake"
 grep -q "Cipher is" /tmp/sc-desync.example.out || fail "desync session did not complete the TLS handshake"
+grep -q "Cipher is" /tmp/sc-neutral.example.out || fail "neutral session did not complete the TLS handshake"
 [ -n "$BYPASS_LEN" ] && [ "$BYPASS_LEN" -gt 500 ] || fail "bypass CH must pass unmodified (one large segment), got: $BYPASS_LEN"
 [ -n "$DESYNC_LEN" ] && [ "$DESYNC_LEN" -lt "$BYPASS_LEN" ] || fail "catch-all CH must be split (first piece smaller than the full CH), got: $DESYNC_LEN vs $BYPASS_LEN"
 [ "$DESYNC_N" -gt "$BYPASS_N" ] || fail "the catch-all must split (more data packets than the bypass path)"
+[ -n "$NEUTRAL_LEN" ] && [ "$NEUTRAL_LEN" -gt 500 ] || fail "a host outside the whitelist and every policy list must pass unmodified (one large segment), got: $NEUTRAL_LEN"
+[ "$NEUTRAL_N" = "$BYPASS_N" ] || fail "the neutral host must not be split (same data-packet count as the bypass path): $NEUTRAL_N vs $BYPASS_N"
 kill "$ENG_PID" 2>/dev/null
 wait "$ENG_PID" 2>/dev/null
 ENG_PID=
 kill "$SINK_PID" 2>/dev/null
-echo "INVENTORY-OK (bypass SNI passed the CH in one segment, catch-all split it; both handshakes green)"
+SINK_PID=
+# back to blanket before the device-group part (its out-group/list-miss
+# probes expect the blanket catch-all fall-through)
+uci set "$CONF.whitelist.enabled=0"
+uci delete "$CONF.whitelist.domains" 2>/dev/null || :
+uci commit "$CONF"
+echo "INVENTORY-OK (bypass SNI passed the CH in one segment, the whitelist-listed SNI was split by the scoped catch-all, the neutral SNI passed unmodified; all handshakes green)"
 
 # ---- [12] live device-group inventory: --filter-mark targets ONE group ----
 # The REAL rendered table (nft-apply) carries the #102 source rules: a

@@ -330,8 +330,12 @@ first match wins (nfqws2 profile semantics, spike-75 §1.2):
   segment); strategy = proto filters + the referenced profile's desync
   words (the profile's own `--filter-*`/`--payload` words excluded - one
   filter source per block)
-- while any block renders, the whitelist binding (#70) is IGNORED (warned):
-  the blocks own their per-list hostlists
+- whitelist binding composes with policies (#125): the blocks own their
+  per-list hostlists, and the catch-all segment keeps the #70 binding
+  (`--hostlist=whitelist.hosts` right after the catch-all's separating
+  `--new`, re-emitted after every catch-all-internal `--new`) - a whitelist
+  host outside every policy list still desyncs, a host outside both lists
+  passes unmodified; configs without policies render byte-identical
 - files: `/usr/share/wanguard-antidpi/lists/<list>.hosts` per REFERENCED
   list (whitelist-refresh, same dedupe/sort/LF/0644/verify conventions); a
   missing file keeps the engine from starting (#70 contract)
@@ -343,11 +347,12 @@ first match wins (nfqws2 profile semantics, spike-75 §1.2):
   byte-identical
 
 Verification contract: `tests/test-policies.sh` - structural render matrix
-(block shapes, priority order, none/validation/whitelist-ignored, status
-surfaces) plus live NFQUEUE scenarios: the engine starts and serves traffic
-on a 2-policy argv, and the send inventory (tcpdump against a local sink)
-proves the bypass path passes the ClientHello unmodified while the
-catch-all splits it.
+(block shapes, priority order, none/validation, the #125 whitelist binding
+on the catch-all, status surfaces) plus live NFQUEUE scenarios: the engine
+starts and serves traffic on a 2-policy argv, and the send inventory
+(tcpdump against a local sink, whitelist mode on) proves the bypass path
+passes the ClientHello unmodified, the whitelist-listed host is split by
+the scoped catch-all, and a host outside both lists passes unmodified.
 
 ## 3.6 forward-source scope (#102, spike #95 phase B)
 
@@ -605,9 +610,9 @@ Legacy coexistence: while NO profile section exists, the engine argv
 renders verbatim from `engine.nfqws2_opt` (the pre-#84 golden); once
 profile sections exist, the legacy list is IGNORED (warned on every
 render) and the UI offers a one-click adopt. Whitelist (#70) merges into
-the same hostlist pipeline as the named domainlists; while any policy
-block renders, the whitelist binding is IGNORED (warned) - the blocks
-carry their own per-list hostlists (3.5). Render algorithms and
+the same hostlist pipeline as the named domainlists; the blocks carry
+their own per-list hostlists and the catch-all keeps the whitelist
+binding (3.5, #125). Render algorithms and
 validation contracts in 3.4/3.5 apply unchanged; profiles add the
 `--new` block grammar (the FIRST block continues the base argv segment -
 a leading empty segment would render a filterless match-everything
