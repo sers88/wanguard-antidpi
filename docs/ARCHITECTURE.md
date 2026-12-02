@@ -544,9 +544,15 @@ buttons: `apply --check --json` (validation card), `apply --json`
   restart-vs-SIGHUP from evidence - hostlist CONTENT changes re-read on
   SIGHUP (queue and live connections untouched, #70), argv drift
   (strategy words, policy blocks, filters, the debug flag) restarts
-  through the init script. Exit codes 0 ok / 1 validation failure /
-  2 partial (a non-fatal step kept a fallback) map to the ok / FAILED /
-  PARTIAL notifications.
+  through the init script. Before every restart the exact new argv is
+  preflighted in validate-only mode (`nfqws2 --intercept=0`, issue #126:
+  the queue is never bound, the running engine is never disturbed); a
+  rejected argv aborts the apply with exit 1 and the engine's own reason
+  line, which the FAILED notification surfaces verbatim
+  (`preflight.detail` in the `apply --json` document). The same probe
+  backs the `apply --check` "Configuration syntax" item. Exit codes
+  0 ok / 1 validation failure / 2 partial (a non-fatal step kept a
+  fallback) map to the ok / FAILED / PARTIAL notifications.
 
 ### 7.3 Staged-UCI editing model (#81-#85)
 

@@ -581,9 +581,25 @@ Rules of the road:
   without config changes is a no-op. Exit codes: 0 ok, 1 validation
   failure, 2 partial (a non-fatal step kept a fallback - e.g. tunnel-update
   kept the last known exclusion set). `--check` is a read-only preflight
-  (config renders, nft table in force, mark installed with our value,
-  engine running, hostlist present when consumed) with a human report or
-  `--json`. DRYRUN prints the plan without touching live state.
+  (config renders AND passes the engine-level probe, nft table in force,
+  mark installed with our value, engine running, hostlist present when
+  consumed) with a human report or `--json`. DRYRUN prints the plan without
+  touching live state.
+- **strategy validation before a restart (issue #126)**: before every
+  engine restart the exact new argv is preflighted in validate-only mode -
+  `nfqws2 --intercept=0 <argv>` exercises the real parser and the lua
+  function names WITHOUT binding the queue (the running engine is never
+  disturbed). A rejected argv never restarts: apply exits 1 with the
+  engine's own reason line (e.g. `desync function 'x' does not exist`),
+  the old engine keeps running, and the LuCI apply banner shows that text.
+  `apply --check` folds the same probe into its "Configuration syntax"
+  item. The engine has two blind spots the preflight cannot see (both rc
+  0), so the CLI also carries a structural lint: a `--lua-desync=` word
+  with no `--payload=` before it in the same profile block describes a
+  desync function that never receives packets (the engine runs it inert) -
+  apply warns on stderr and continues. The LuCI profile editor refuses to
+  stage such words in the first place (an inline error, same contract as
+  the whitespace guard); the warnings panel is a later UX stage.
 - **events (issue #88)**: `wanguard-antidpi events [--json]
   [--filter=engine|nfqws2|antidpi|mihomo] [--tail=N]` - the Tests & Logs
   log viewer's surface. Same syslog tail as the status events (engine =

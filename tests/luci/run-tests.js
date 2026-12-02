@@ -508,6 +508,9 @@ suite('#80/#81 overview: strategy, tunnel, validation, pending bar', async () =>
 		steps: { mark: 'ok', tunnel: 'kept-last-known', nft: 'applied', whitelist: 'refreshed', engine: 'noop' } });
 	const APPLY_FAIL = JSON.stringify({ ok: false, partial: false,
 		steps: { mark: 'failed', tunnel: 'ok', nft: 'failed', whitelist: 'refreshed', engine: 'noop' } });
+	const APPLY_PREFLIGHT_FAIL = JSON.stringify({ ok: false, partial: true,
+		steps: { mark: 'ok', tunnel: 'skipped', nft: 'applied', whitelist: 'refreshed', engine: 'preflight-failed' },
+		preflight: { ok: false, detail: "desync function 'no_such_function' does not exist" } });
 
 	SERVER = freshServer();
 	UCI = makeUci(SERVER);
@@ -684,6 +687,23 @@ suite('#80/#81 overview: strategy, tunnel, validation, pending bar', async () =>
 	await tick();
 	ok('apply: FAILED notification is an error', UI._notes.some((n) => n[0] === 'error' &&
 		n[1].includes('Apply FAILED')));
+
+	/* #126: a preflight rejection carries the engine's own reason */
+	UI._notes.length = 0;
+	RPC.routes['file.exec'] = (cmd, args) => {
+		if (args[0] === 'status') return Promise.resolve({ code: 0,
+			stdout: STATUS({ pending: { count: 1, sections: [ 'profiles' ] } }), stderr: '' });
+		if (args[0] === 'engine-cmdline') return Promise.resolve({ code: 0, stdout: CMDLINE_OK, stderr: '' });
+		if (args[0] === 'apply' && args[1] === '--json')
+			return Promise.resolve({ code: 1, stdout: APPLY_PREFLIGHT_FAIL, stderr: '' });
+		return Promise.resolve({ code: 2, stdout: '', stderr: 'unexpected' });
+	};
+	click(findButton(ad.state.bodyNode, 'Review & Apply'));
+	await tick();
+	await tick();
+	ok('apply: preflight rejection surfaces the engine reason', UI._notes.some((n) => n[0] === 'error' &&
+		n[1].includes('the engine rejected the strategy') &&
+		n[1].includes("desync function 'no_such_function' does not exist")), UI._notes.map((n) => n[1]));
 
 	UI._notes.length = 0;
 	RPC.routes['file.exec'] = (cmd, args) => {
@@ -1726,10 +1746,24 @@ suite('#84/#85 profiles: drawer, presets, badges, reorder, guards', async () => 
 	await tick();
 	ok('whitespace rejected in edit mode', texts().includes('Each strategy word must be a single argv word'));
 	ok('whitespace never staged (words intact)', JSON.stringify(uciGet('prof_tcp_main', 'strategy_words')).indexOf(' 443') < 0);
+	/* #126: a starved --lua-desync= (no --payload= before it in its block)
+	 * is refused at staging time, like the whitespace guard */
+	ta = textareas()[0];
+	type(ta, '--filter-tcp=443\n--lua-desync=multisplit:pos=midsld\n');
+	fire(ta, 'change', { target: { value: ta.value } });
+	await tick();
+	ok('starved desync rejected in edit mode', texts().includes('has no --payload= before it in the block'), texts());
+	/* the staged words must not be the starved pair (the good TCP trio
+	 * legitimately contains the same desync word - compare the whole set) */
+	ok('starved words never staged', JSON.stringify(uciGet('prof_tcp_main', 'strategy_words')) !==
+		JSON.stringify([ '--filter-tcp=443', '--lua-desync=multisplit:pos=midsld' ]),
+		uciGet('prof_tcp_main', 'strategy_words'));
+	/* a fed block (payload first) passes the lint */
 	ta = textareas()[0];
 	type(ta, '--filter-tcp=443\n--payload=tls_client_hello\n--lua-desync=multisplit:pos=midsld');
 	fire(ta, 'change', { target: { value: ta.value } });
 	await tick();
+	ok('fed block stages cleanly (lint error cleared)', texts().includes('has no --payload= before it in the block') === false, texts());
 	/* preset onto an existing profile: two-step (no silent overwrite) */
 	click(btn('QUIC over UDP (generic)'));
 	await tick();
@@ -1889,6 +1923,23 @@ suite('#84/#85 profiles: drawer, presets, badges, reorder, guards', async () => 
 	await tick();
 	ok('cancel drops the draft (nothing staged)', stagedSids().every((s) => s !== 'prof_draft_never'));
 	ok('cancel leaves committed truth clean', ad.state.profiles.dirty === false);
+
+	/* ==== K2. #126: the create path refuses starved words the same way ==== */
+	click(btn('New profile'));
+	await tick();
+	type(inputByPh('Profile name'), 'Lint Never');
+	ta = textareas()[0];
+	type(ta, '--filter-tcp=443\n--lua-desync=multisplit:pos=midsld\n');
+	fire(ta, 'change', { target: { value: ta.value } });
+	await tick();
+	click(btn('Create profile'));
+	await tick();
+	ok('starved desync refused at create (drawer stays open)', btn('Create profile') != null, texts());
+	ok('create error names the fix', texts().includes('has no --payload= before it in the block'), texts());
+	ok('create lint never staged', stagedSids().every((s) => s !== 'prof_lint_never'), stagedSids());
+	click(btn('Cancel'));
+	await tick();
+	ok('lint-failed draft cancel leaves nothing staged', stagedSids().every((s) => s !== 'prof_lint_never'));
 
 	/* ==== L. poll tick never rebuilds the tab ==== */
 	click(findAll(ad.state.bodyNode, (n) => n.tag === 'button' && flat(n) === 'Edit')[0]);

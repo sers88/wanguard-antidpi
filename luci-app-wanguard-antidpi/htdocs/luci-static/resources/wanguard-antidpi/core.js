@@ -867,6 +867,11 @@ function applyNotice(res) {
 	}
 	if (doc == null || doc.steps == null)
 		return _('The apply output could not be parsed - check the system log.');
+	/* #126: the engine-level preflight rejected the strategy - the engine's
+	 * own reason line is the only useful part of the failure */
+	if (doc.preflight != null && doc.preflight.ok == false)
+		return _('Apply FAILED: the engine rejected the strategy (%s).')
+			.format(doc.preflight.detail || 'rc != 0');
 	var steps = [];
 	for (var k in doc.steps)
 		steps.push('%s:%s'.format(k, doc.steps[k]));
@@ -2281,6 +2286,41 @@ function profilesParseWords(text) {
 	return { words: words, bad: bad };
 }
 
+/* structural lint (#126): a --lua-desync= word that has no --payload=
+ * before it in the same profile block (blocks split on --new; the engine
+ * binds a lua function to the packet type payload-declared earlier in its
+ * block) never receives packets - the engine runs it inert. The CLI only
+ * warns on such a render; the editor refuses to stage the words at all
+ * (the same contract as the whitespace guard: invalid input is never
+ * staged). */
+function profilesLintWords(words) {
+	var msg = null;
+	var starved = [];
+	var fed = false;
+	var block = 1;
+	var fmt = function(b, ds) {
+		return _('Block %d: %s has no --payload= before it in the block - the engine would run it inert.')
+			.format(b, ds.join(', '));
+	};
+	for (var i = 0; i < words.length; i++) {
+		if (words[i] == '--new') {
+			if (starved.length)
+				msg = msg || fmt(block, starved);
+			starved = [];
+			fed = false;
+			block++;
+			continue;
+		}
+		if (words[i].indexOf('--payload=') === 0)
+			fed = true;
+		else if (!fed && words[i].indexOf('--lua-desync=') === 0)
+			starved.push(words[i]);
+	}
+	if (starved.length)
+		msg = msg || fmt(block, starved);
+	return msg;
+}
+
 /* proto tokens ride in a single space-separated option (design contract;
  * policy matching #86 reads them) */
 function profilesToggleProto(sid, token, on) {
@@ -2309,6 +2349,12 @@ function profilesSetWords(sid) {
 	var parsed = profilesParseWords(text);
 	if (parsed.bad.length) {
 		state.profiles.errors[sid] = _('Each strategy word must be a single argv word (no whitespace): %s').format(parsed.bad.join(', '));
+		renderProfiles();
+		return;
+	}
+	var lint = profilesLintWords(parsed.words);
+	if (lint) {
+		state.profiles.errors[sid] = lint;
 		renderProfiles();
 		return;
 	}
@@ -2344,6 +2390,12 @@ function profilesAddProfile() {
 	var parsed = profilesParseWords(d.wordsText);
 	if (parsed.bad.length) {
 		state.profiles.errors.editor = _('Each strategy word must be a single argv word (no whitespace): %s').format(parsed.bad.join(', '));
+		renderProfiles();
+		return;
+	}
+	var lint = profilesLintWords(parsed.words);
+	if (lint) {
+		state.profiles.errors.editor = lint;
 		renderProfiles();
 		return;
 	}

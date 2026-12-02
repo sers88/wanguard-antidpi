@@ -40,7 +40,15 @@
 #   [8]  --check catches a foreign routing-mark
 #   [9]  --check catches a flushed nft table
 #   [10] unknown argument -> exit 1 (validation)
+#   [12] bad strategy profile -> the engine preflight (--intercept=0)
+#        aborts the restart: exit 1, pid untouched, --check FAILED with the
+#        engine's own reason; DRYRUN names the preflight without running it
+#   [13] good strategy -> the preflight passes while the old engine holds
+#        the queue, the restart goes through (#126)
+#   [14] inert block (--lua-desync= without a preceding --payload=) -> lint
+#        warn on stderr, apply still green (#126)
 #   [11] tunnel resolution failure -> PARTIAL (exit 2), everything else ok
+#        (kept last: its unresolvable host would taint every later apply)
 set -eu
 
 CLI=/usr/bin/wanguard-antidpi
@@ -477,6 +485,69 @@ run OUT RC "$CLI" apply --bogus
 assert_out 'unknown argument' "$OUT"
 echo "USAGE-OK (bad flag = validation failure)"
 
+# ---- [12] bad strategy -> engine preflight aborts the restart ----
+echo "== [12] bad strategy -> preflight aborts the restart (pid untouched)"
+uci set wanguard-antidpi.prof_pf=profile
+uci set wanguard-antidpi.prof_pf.enabled='1'
+uci add_list wanguard-antidpi.prof_pf.strategy_words='--filter-tcp=443'
+uci add_list wanguard-antidpi.prof_pf.strategy_words='--payload=tls_client_hello'
+uci add_list wanguard-antidpi.prof_pf.strategy_words='--lua-desync=no_such_function'
+uci commit wanguard-antidpi
+BEFORE=$(epid)
+run OUT RC "$CLI" apply
+[ "$RC" = 1 ] || fail "expected exit 1 on a bad strategy (got $RC): $OUT"
+assert_out 'apply-result: FAILED' "$OUT"
+assert_out 'preflight failed' "$OUT"
+assert_out "desync function 'no_such_function' does not exist" "$OUT"
+[ -n "$BEFORE" ] || fail "no live engine before the preflight scenario"
+[ "$(epid)" = "$BEFORE" ] || fail "a preflight failure must not disturb the running engine ($BEFORE -> $(epid))"
+# DRYRUN names the preflight in the plan but never runs the probe
+run OUT RC env WANGUARD_ANTIDPI_DRYRUN=1 "$CLI" apply
+[ "$RC" = 0 ] || fail "DRYRUN on a bad strategy exited $RC: $OUT"
+assert_out 'DRYRUN: engine: would restart' "$OUT"
+assert_out 'DRYRUN: engine: would preflight' "$OUT"
+# --check names the same failure with the engine's own text
+run OUT RC "$CLI" apply --check
+[ "$RC" = 1 ] || fail "expected --check exit 1 on a bad strategy (got $RC)"
+assert_out 'check: config: FAILED' "$OUT"
+assert_out 'desync function' "$OUT"
+"$CLI" apply --check --json > "$JS" || true
+ucode -e "import { open } from 'fs'; let s = json(open('$JS').read('all')); if (s.checks.config.ok != false) { warn('config item must fail\n'); exit(1); } if (index(s.checks.config.detail || '', 'desync function') < 0) { warn('config detail must carry the engine reason\n'); exit(1); }" \
+	|| fail "--check --json preflight detail wrong"
+echo "PREFLIGHT-OK (bad strategy: apply exit 1, pid untouched, --check FAILED with the engine reason)"
+
+# ---- [13] good strategy -> preflight rc 0 with the queue busy, restart proceeds ----
+echo "== [13] good strategy applies (preflight passes while the old engine holds the queue)"
+uci del_list wanguard-antidpi.prof_pf.strategy_words='--lua-desync=no_such_function'
+uci add_list wanguard-antidpi.prof_pf.strategy_words='--new'
+uci add_list wanguard-antidpi.prof_pf.strategy_words='--filter-udp=443'
+uci add_list wanguard-antidpi.prof_pf.strategy_words='--payload=quic_initial'
+uci add_list wanguard-antidpi.prof_pf.strategy_words='--lua-desync=fake:repeats=2'
+uci commit wanguard-antidpi
+run OUT RC "$CLI" apply
+[ "$RC" = 0 ] || fail "good-strategy apply exited $RC: $OUT"
+assert_out 'apply: engine: restarted' "$OUT"
+[ "$(epid)" != "$BEFORE" ] || fail "expected a fresh engine pid after the good apply"
+echo "PREFLIGHT-PASS-OK (valid argv preflighted rc 0 against a held queue, restart went through)"
+
+# ---- [14] lint: inert block (--lua-desync= without a preceding --payload=) warns but applies ----
+echo "== [14] inert block -> lint warn, apply still green"
+uci set wanguard-antidpi.prof_lint=profile
+uci set wanguard-antidpi.prof_lint.enabled='1'
+uci add_list wanguard-antidpi.prof_lint.strategy_words='--filter-tcp=443'
+uci add_list wanguard-antidpi.prof_lint.strategy_words='--lua-desync=multisplit:pos=midsld'
+uci commit wanguard-antidpi
+run OUT RC "$CLI" apply
+[ "$RC" = 0 ] || fail "a lint warn must not fail the apply (got $RC): $OUT"
+assert_out 'strategy lint:' "$OUT"
+assert_out 'has no --payload= before it in the block' "$OUT"
+assert_out 'apply: engine: restarted' "$OUT"
+uci delete wanguard-antidpi.prof_lint
+uci commit wanguard-antidpi
+run OUT RC "$CLI" apply
+[ "$RC" = 0 ] || fail "lint-cleanup apply exited $RC: $OUT"
+echo "LINT-OK (inert block warned, apply green; a fed block stays silent)"
+
 # ---- [11] tunnel resolution failure -> PARTIAL ----
 echo "== [11] tunnel failure -> PARTIAL (exit 2)"
 uci set wanguard-antidpi.tunnel=tunnel
@@ -497,6 +568,7 @@ echo "PARTIAL-OK (tunnel fallback kept, table applied, exit 2)"
 "$CLI" nft-flush >/dev/null
 uci -q delete wanguard-antidpi.tunnel || true
 uci -q delete wanguard-antidpi.whitelist || true
+uci -q delete wanguard-antidpi.prof_pf || true
 uci commit wanguard-antidpi
 cp /tmp/conf.default "$CONF"
 rm -f "$MIHOMO_CONF"
