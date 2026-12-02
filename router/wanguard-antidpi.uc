@@ -50,7 +50,13 @@
 //                   #77): mark-ensure -> tunnel-update -> nft-apply ->
 //                   whitelist-refresh -> engine (restart-vs-SIGHUP per the
 //                   #70 evidence: list content = HUP, strategy words =
-//                   restart through the init script). Exit codes: 0 ok,
+//                   restart through the init script). Before every restart
+//                   the exact new argv is preflighted in validate-only mode
+//                   (`nfqws2 --intercept=0`, issue #126: no queue is bound);
+//                   a rejected argv never restarts the engine - exit 1 with
+//                   the engine's own reason, the old engine keeps running.
+//                   A --lua-desync= without --payload= in its block is
+//                   warned (legal but inert). Exit codes: 0 ok,
 //                   1 validation failure, 2 partial (a non-fatal step kept
 //                   a fallback). --check = read-only preflight (human or
 //                   --json report); repeated apply without config changes
@@ -2514,11 +2520,13 @@ function cmd_status() {
 // kept a fallback - e.g. tunnel-update kept the last known exclusion set on
 // a total resolution failure).
 //
-// --check: preflight WITHOUT mutations - config renders, nft table in force,
-// mark installed with our value, engine running, hostlist file present when
-// the engine consumes it. Human output; --json adds a machine-readable
-// report. DRYRUN (the README convention) prints the full plan without
-// touching any live state.
+// --check: preflight WITHOUT mutations - config renders AND passes the
+// engine-level preflight (the validate-only --intercept=0 probe, issue
+// #126), nft table in force, mark installed with our value, engine running,
+// hostlist file present when the engine consumes it. Human output; --json
+// adds a machine-readable report. DRYRUN (the README convention) prints the
+// full plan without touching any live state (the engine probe itself only
+// runs on the real restart path, against the freshly refreshed files).
 // ---------------------------------------------------------------------------
 
 function apply_running_argv() {
@@ -2613,6 +2621,72 @@ function apply_child(args, quiet) {
 	return system(CLI_SELF + ' ' + args + ((quiet) ? ' >/dev/null 2>&1' : ''));
 }
 
+function engine_preflight_run(words) {
+	// engine-level preflight (issue #126, spike-96 probe P-L): run the REAL
+	// engine in validate-only mode - `nfqws2 --intercept=0 <argv>` does NOT
+	// bind the queue (verified in the container: it works while another
+	// engine holds the queue), returns rc 1 with its own reason line on an
+	// unknown desync function, and rc 0 ("no intercept quit") on a valid
+	// argv. --dry-run is useless here (it cannot see lua functions), and
+	// the engine has no opinion on --lua-desync= without --payload= (rc 0)
+	// - that blind spot stays with the structural lint below. Returns
+	// { rc, detail }: detail is the engine's last output line (the
+	// human-readable reason), rc -1 = the binary itself is missing.
+	if (!access(ENGINE, 'x'))
+		return { rc: -1, detail: 'engine binary missing (' + ENGINE + ')' };
+	let tmp = '/tmp/wanguard-antidpi-preflight.log';
+	let cmd = ENGINE + ' --intercept=0';
+	for (let i = 0; i < length(words); i++)
+		cmd += ' ' + sh_quote(words[i]);
+	cmd += ' >' + sh_quote(tmp) + ' 2>&1';
+	let rc = system(cmd);
+	let text = readfile(tmp);
+	unlink(tmp);
+	let detail = null;
+	if (text != null) {
+		let lines = split(trim(text), '\n');
+		if (length(lines) > 0)
+			detail = trim(lines[length(lines) - 1]);
+		if (detail == '')
+			detail = null;
+	}
+	return { rc: rc, detail: detail };
+}
+
+function strategy_lint_warnings(words) {
+	// structural lint (issue #126): a `--lua-desync=` word that has no
+	// `--payload=` BEFORE it in the same profile block (blocks split on
+	// --new; the engine contract binds a lua function to the packet type
+	// payload-declared earlier in its block) never receives packets - the
+	// engine starts it INERT (CPU 0%, traffic unchanged; no error is
+	// produced). --intercept=0 cannot see this (probe P-L: rc 0), so the
+	// lint stays a warn, never a die: the argv is legal syntax, just
+	// useless as written.
+	let warns = [];
+	let starved = [];
+	let fed = false;
+	let block = 1;
+	for (let i = 0; i < length(words); i++) {
+		if (words[i] == '--new') {
+			for (let j = 0; j < length(starved); j++)
+				push(warns, 'block ' + block + ': ' + starved[j] +
+					' has no --payload= before it in the block - the engine starts the function inert');
+			starved = [];
+			fed = false;
+			block++;
+			continue;
+		}
+		if (substr(words[i], 0, 10) == '--payload=')
+			fed = true;
+		else if (!fed && substr(words[i], 0, 13) == '--lua-desync=')
+			push(starved, words[i]);
+	}
+	for (let j = 0; j < length(starved); j++)
+		push(warns, 'block ' + block + ': ' + starved[j] +
+			' has no --payload= before it in the block - the engine starts the function inert');
+	return warns;
+}
+
 function apply_check_run(want_json) {
 	let checks = {};
 	let ok = true;
@@ -2630,7 +2704,31 @@ function apply_check_run(want_json) {
 		checks.config = { ok: false, detail: (length(cerr) > 0) ? cerr : 'engine-cmdline render failed' };
 		ok = false;
 	} else {
-		checks.config = { ok: true, detail: null };
+		// render ok -> engine-level preflight (issue #126): the same
+		// --intercept=0 probe apply runs before a restart, here against
+		// the CURRENT state. Hostlist words are stripped: a missing list
+		// file is the hostlist item's finding (run whitelist-refresh),
+		// not a syntax error - "Configuration syntax" validates the argv
+		// words themselves. The detail is the engine's own reason.
+		let words = engine_argv();
+		let pf = engine_preflight_run(apply_argv_without_hostlist(words));
+		if (pf.rc != 0) {
+			checks.config = {
+				ok: false,
+				detail: 'preflight: ' + ((pf.detail != null) ? pf.detail : ('rc ' + pf.rc))
+			};
+			ok = false;
+		} else {
+			checks.config = { ok: true, detail: null };
+		}
+		// structural lint (issue #126): warns only - legal-for-the-engine
+		// but inert. Human mode only: --json stays a pure document (the
+		// warnings[] surface is a later UX stage).
+		if (!want_json) {
+			let lint = strategy_lint_warnings(words);
+			for (let wi = 0; wi < length(lint); wi++)
+				warn('wanguard-antidpi: strategy lint: ' + lint[wi] + '\n');
+		}
 	}
 
 	// nft: table in force AND the template still renders (a broken
@@ -2760,8 +2858,15 @@ function cmd_apply() {
 	// validation (issue #102: blanket/duplicate/malformed sources must fail
 	// before mark-ensure touches anything).
 	let c = load_config();
-	engine_argv();
+	let new_argv = engine_argv();
 	render_nft();
+	// structural lint (issue #126): a --lua-desync= without --payload= in
+	// its profile block is legal for the engine but inert. Warn on every
+	// apply surface (human stderr; JSON consumers read stdout only) - the
+	// LuCI profile editor refuses to stage such words in the first place.
+	let lint = strategy_lint_warnings(new_argv);
+	for (let li = 0; li < length(lint); li++)
+		warn('wanguard-antidpi: strategy lint: ' + lint[li] + '\n');
 
 	if (dryrun()) {
 		let cur = access(HOSTLIST, 'r') ? readfile(HOSTLIST) : null;
@@ -2779,6 +2884,8 @@ function cmd_apply() {
 		if (dpol != null && length(dpol.lists) > 0)
 			print('DRYRUN: would render ' + length(dpol.lists) + ' policy list file(s) under ' + POLICY_LISTS_DIR + '\n');
 		print('DRYRUN: engine: would ' + d.action + ' (' + d.reason + ')\n');
+		if (d.action == 'restart')
+			print('DRYRUN: engine: would preflight (nfqws2 --intercept=0) before the restart\n');
 		print('DRYRUN: apply plan printed - no changes made\n');
 		exit(0);
 	}
@@ -2833,6 +2940,30 @@ function cmd_apply() {
 	// [5] engine: restart-vs-SIGHUP per the #70 evidence
 	let d = apply_engine_decision(file_changed);
 	if (d.action == 'restart') {
+		// engine-level preflight (issue #126): validate the EXACT argv
+		// about to be exec'd, in validate-only mode (--intercept=0 never
+		// binds the queue, so the running engine is untouched). A failure
+		// keeps the old engine alive (or down): the restart never happens,
+		// and the engine's own reason line surfaces in the result. The
+		// argv is validated against the freshly refreshed list files of
+		// step [4], so a missing hostlist is caught here too - exactly
+		// the state the restart would have died on.
+		let pf = engine_preflight_run(new_argv);
+		if (pf.rc != 0) {
+			let line = (pf.detail != null) ? pf.detail : ('rc ' + pf.rc);
+			steps.engine = 'preflight-failed';
+			fatal = true;
+			partial = true;
+			warn('wanguard-antidpi: apply: engine preflight failed: ' + line + '\n');
+			if (!want_json)
+				print('apply: engine: preflight failed - ' + line + '\n');
+			if (want_json)
+				printf('%J\n', { ok: false, partial: true, steps: steps,
+					preflight: { ok: false, detail: line } });
+			else
+				print('apply-result: FAILED\n');
+			exit(1);
+		}
 		let rc = system(INIT + ' restart >/dev/null 2>&1');
 		if (rc == 0) {
 			steps.engine = 'restarted';
