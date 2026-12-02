@@ -3669,11 +3669,19 @@ function buildPoliciesView() {
 		}
 	});
 	searchInput.value = state.policies.search || '';
+	/* the whitelist binding rides the catch-all too (#125): in whitelist mode
+	 * the green chip names both scopes - the rendered count alone would
+	 * overstate the desync surface for hosts outside every list */
+	var wlOn = (uci.get('wanguard-antidpi', 'whitelist', 'enabled') == '1');
 	list.appendChild(E('div', { 'class': 'wg-ad-head' }, [
 		E('h3', {}, [ _('Processing policies'), ' ',
 			chipEl({ cls: 'wg-ad-chip-muted', label: '%d rendered'.format(m.rendered),
 				title: _('Committed block count from the status document - first match wins, catch-all last') }),
-			(m.rendered > 0) ? chipEl({ cls: 'wg-ad-chip-ok', label: _('Desync scoped by policies') }) : E([]) ]),
+			(m.rendered > 0) ? chipEl({ cls: 'wg-ad-chip-ok',
+				label: wlOn ? _('Desync scoped by policies + the whitelist') : _('Desync scoped by policies'),
+				title: wlOn
+					? _('Policy blocks keep their own hostlists; the catch-all profile also carries the whitelist hostlist - hosts outside every list pass unmodified')
+					: _('First match wins, catch-all last') }) : E([]) ]),
 		E('div', { 'class': 'wg-ad-actions' }, [
 			searchInput,
 			E('button', {

@@ -2033,6 +2033,22 @@ suite('#86/#87 policies: table, drawer refs, drag, badges, guards', async () => 
 	ok('table header', texts().includes('Processing policies'));
 	ok('rendered-count chip from the status document', chips().includes('1 rendered'), chips());
 	ok('scoped-by-policies chip', chips().includes('Desync scoped by policies'), chips());
+	/* the whitelist-scoped variant (#125): while whitelist mode is on the
+	 * chip names BOTH scopes - the catch-all carries whitelist.hosts too */
+	SERVER.committed['wanguard-antidpi'].whitelist.enabled = '1';
+	UCI.unload('wanguard-antidpi');
+	ad.switchTab('overview');
+	ad.switchTab('policies');
+	await tick(); await tick();
+	ok('whitelist-scoped chip while whitelist mode is on',
+		chips().includes('Desync scoped by policies + the whitelist'), chips());
+	SERVER.committed['wanguard-antidpi'].whitelist.enabled = '0';
+	UCI.unload('wanguard-antidpi');
+	ad.switchTab('overview');
+	ad.switchTab('policies');
+	await tick(); await tick();
+	ok('policies-only chip restored with whitelist off',
+		chips().includes('Desync scoped by policies'), chips());
 	ok('columns: Priority / Match / Strategy / State',
 		texts().includes('Priority') && texts().includes('Match') &&
 		texts().includes('Strategy') && texts().includes('State'), texts());
