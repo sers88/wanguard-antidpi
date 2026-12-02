@@ -260,7 +260,16 @@ function makeUci(server) {
 			st.creates[conf][sid] = { '.type': type, '.anonymous': !name, '.index': 1000 };
 			return sid;
 		},
-		remove(conf, sid) {
+		remove(conf, sid, opt) {
+			/* option-level remove (the real client's third arg): staged as
+			 * a null change - get() reports null, the merge drops it */
+			if (opt != null) {
+				if (st.creates[conf] && st.creates[conf][sid]) { delete st.creates[conf][sid][opt]; return; }
+				st.changes[conf] = st.changes[conf] || {};
+				st.changes[conf][sid] = st.changes[conf][sid] || {};
+				st.changes[conf][sid][opt] = null;
+				return;
+			}
 			if (st.creates[conf] && st.creates[conf][sid]) { delete st.creates[conf][sid]; return; }
 			st.deletes[conf] = st.deletes[conf] || {};
 			st.deletes[conf][sid] = true;
@@ -441,6 +450,11 @@ function texts() { return flat(ad.state.bodyNode); }
 function btn(label) { return findButton(ad.state.bodyNode, label); }
 function btnN(label, idx) {
 	return findAll(ad.state.bodyNode, (n) => n.tag === 'button' && flat(n) === label)[idx] || null;
+}
+/* substring match (the #128 advanced toggle carries an arrow prefix that
+ * flips with the state) */
+function btnSub(label) {
+	return findAll(ad.state.bodyNode, (n) => n.tag === 'button' && flat(n).indexOf(label) >= 0)[0] || null;
 }
 function inputByPh(ph) {
 	return findAll(ad.state.bodyNode, (n) => n.tag === 'input' && n.attrs.placeholder === ph)[0] || null;
@@ -1686,11 +1700,18 @@ suite('#84/#85 profiles: drawer, presets, badges, reorder, guards', async () => 
 	await tick();
 	ok('name-required error shown', texts().includes('Enter a profile name.'));
 	ok('nothing staged on invalid create', profSids().length === 0 && stagedSids().length === 0);
-	/* preset: fills the draft words + proto */
+	/* preset: fills the draft words + proto (on an old CLI the tier-0
+	 * generic preset row answers - byte-identical words); #128: the draft
+	 * carries the bookmark, the advanced words editor stays collapsed */
 	click(btn('TLS over TCP (generic)'));
 	await tick();
+	ok('preset fills the draft words', ad.state.profiles.draft.wordsText === '--filter-tcp=443\n--payload=tls_client_hello\n--lua-desync=multisplit:pos=midsld', ad.state.profiles.draft.wordsText);
+	ok('preset bookmark rides the draft', ad.state.profiles.draft.preset === 'tls-split', ad.state.profiles.draft.preset);
+	ok('advanced collapsed by default (no textarea)', textareas().length === 0, textareas().length);
+	click(btnSub('Advanced: strategy words'));
+	await tick();
 	let ta = textareas()[0];
-	ok('preset fills the draft words textarea', (ta || {}).value === '--filter-tcp=443\n--payload=tls_client_hello\n--lua-desync=multisplit:pos=midsld', ta && ta.value);
+	ok('expanded: preset words in the textarea', (ta || {}).value === '--filter-tcp=443\n--payload=tls_client_hello\n--lua-desync=multisplit:pos=midsld', ta && ta.value);
 	ok('preset proto visible as an active toggle', findAll(ad.state.bodyNode, (n) => n.tag === 'button' &&
 		typeof n.attrs.class === 'string' && n.attrs.class.indexOf('wg-ad-modebtn-active') >= 0).map(flat).includes('TCP'));
 	/* name + create */
@@ -1743,6 +1764,9 @@ suite('#84/#85 profiles: drawer, presets, badges, reorder, guards', async () => 
 	await tick();
 	ok('drawer opens in edit mode', texts().includes('Edit profile: TCP Main'), texts());
 	ok('drawer Close button', btn('Close') != null);
+	ok('edit drawer: advanced collapsed', textareas().length === 0, textareas().length);
+	click(btnSub('Advanced: strategy words'));
+	await tick();
 	ta = textareas()[0];
 	ok('edit words prefilled', (ta || {}).value === '--filter-tcp=443\n--payload=tls_client_hello\n--lua-desync=multisplit:pos=midsld', ta && ta.value);
 	type(ta, '--filter-tcp= 443\n');
@@ -1932,6 +1956,8 @@ suite('#84/#85 profiles: drawer, presets, badges, reorder, guards', async () => 
 	click(btn('New profile'));
 	await tick();
 	type(inputByPh('Profile name'), 'Lint Never');
+	click(btnSub('Advanced: strategy words'));
+	await tick();
 	ta = textareas()[0];
 	type(ta, '--filter-tcp=443\n--lua-desync=multisplit:pos=midsld\n');
 	fire(ta, 'change', { target: { value: ta.value } });
@@ -1947,6 +1973,8 @@ suite('#84/#85 profiles: drawer, presets, badges, reorder, guards', async () => 
 
 	/* ==== L. poll tick never rebuilds the tab ==== */
 	click(findAll(ad.state.bodyNode, (n) => n.tag === 'button' && flat(n) === 'Edit')[0]);
+	await tick();
+	click(btnSub('Advanced: strategy words'));
 	await tick();
 	ta = textareas()[0];
 	type(ta, '--filter-tcp=443\n--payload=tls_client_hello\n--lua-desync=multisplit:pos=midsld\n--filter-udp=443');
@@ -2656,6 +2684,271 @@ suite('#88 tests: counters delta, debug toggle, log viewer, degradations', async
 	ok('counters still alive on uci failure', texts().includes('Queue counters'), texts());
 	ok('log card still alive on uci failure', texts().includes('Syslog tail'), texts());
 	ok('validation still alive on uci failure', btn('Run checks') != null);
+});
+
+/* ==================== #128: strategy library picker ==================== */
+
+/* the drawer pulls the shipped catalog on demand (`presets --json`) and
+ * renders it as cards with the filters; the tier-0 generic presets answer
+ * when the CLI predates the surface (the raw editor always works). The
+ * full cycle drives every catalog word entry: card -> Use -> Create ->
+ * the staged words must be byte-exact the catalog. */
+suite('#128 library picker: header, cards, filters, Use, note/preset, advanced, degradation', async () => {
+	const CAT_SRC = fs.readFileSync(path.join(REPO, 'router', 'strategies.json'), 'utf8');
+	const CAT = JSON.parse(CAT_SRC);
+	const ENTRIES = CAT.strategies;
+	const WORD_ENTRIES = ENTRIES.filter((e) => Array.isArray(e.words));
+	let STATUS_DOC = JSON.stringify({
+		service: { enabled: true, pid: '9', uptime_s: 9 },
+		engine: { pid: '9', version: 'nfqws2 v1.0.8', profiles: 0, profile_sections: [], hostlists: [], running_argv: null },
+		nft: { table_present: true, counters: { tcp: { packets: 1, bytes: 1 }, udp: { packets: 1, bytes: 1 } } },
+		tunnel: { hosts: [], entries: [], update_interval_h: 6, expire_hours: 24, cron: { ok: true, lines: 1 } },
+		whitelist: { mode: 'blanket', domains: [], file: { exists: false, mtime: null } },
+		mihomo: { state: 'installed', mark: '0x10000000', install_on_start: true, backup: true, running: true, api: null, config: '/x', config_missing: false },
+		pending: { count: 0, sections: [] },
+		events: [], degraded: {}
+	});
+	let CMDLINE_OUT = BASE_CMDLINE;
+	const APPLY_OK = JSON.stringify({ ok: true, partial: false, steps: { engine: 'restarted' } });
+	let presetsMode = 'ok';
+
+	SERVER = freshServer();
+	UCI = makeUci(SERVER);
+	RPC.routes['file.exec'] = (cmd, params) => {
+		const sub = (params && params[0]) || '';
+		if (sub === 'status') return Promise.resolve({ code: 0, stdout: STATUS_DOC, stderr: '' });
+		if (sub === 'engine-cmdline') return Promise.resolve({ code: 0, stdout: CMDLINE_OUT, stderr: '' });
+		if (sub === 'apply') return Promise.resolve({ code: 0, stdout: APPLY_OK, stderr: '' });
+		if (sub === 'presets') return (presetsMode === 'ok')
+			? Promise.resolve({ code: 0, stdout: CAT_SRC, stderr: '' })
+			: Promise.resolve({ code: 2, stdout: '', stderr: 'wanguard-antidpi: unknown command: presets' });
+		return Promise.resolve({ code: 2, stdout: '', stderr: 'unexpected: ' + sub });
+	};
+
+	const stagedSids = () => ad.profilesModel().sections.map((p) => p.sid);
+	const cards = () => findAll(ad.state.bodyNode, (n) => n.attrs && typeof n.attrs.class === 'string' &&
+		n.attrs.class.split(' ').indexOf('wg-ad-libcard') >= 0);
+	const cardByTitle = (title) => cards().filter((c) => {
+		const s = findAll(c, (n) => n.tag === 'strong')[0];
+		return s && flat(s) === title;
+	})[0] || null;
+	const cardBtn = (card, label) => card && findAll(card, (n) => n.tag === 'button' && flat(n) === label)[0] || null;
+	/* the library filter row (scoped: the drawer's own proto toggle row also
+	 * carries TCP/QUIC buttons) */
+	const filterRow = () => findAll(ad.state.bodyNode, (n) => n.tag === 'div' &&
+		typeof n.attrs.class === 'string' && n.attrs.class.indexOf('wg-ad-formrow') >= 0 &&
+		findAll(n, (c) => c.tag === 'select').length > 0)[0] || null;
+	const protoFilterBtn = (label) => { const r = filterRow();
+		return (r && findAll(r, (n) => n.tag === 'button' && flat(n) === label)[0]) || null; };
+	const advBtn = () => btnSub('Advanced: strategy words');
+	const editBtn = (idx) => findAll(ad.state.bodyNode, (n) => n.tag === 'button' && flat(n) === 'Edit')[idx || 0] || null;
+	const NOTE_PH = 'Note (optional - a remark for future you)';
+
+	ad = loadCore();
+	v = loadView(ad);
+	await v.load();
+	const header = v.render();
+	await ad.refresh(); ad.update();
+
+	/* ==== A. the header button: Profiles + the drawer in one click ==== */
+	const newBtn = findAll(header, (n) => n.tag === 'button' && flat(n) === '+ New profile')[0];
+	ok('header + New profile is live (no disabled attr)', newBtn != null && newBtn.attrs.disabled === undefined, newBtn && newBtn.attrs);
+	click(newBtn);
+	await tick(); await tick();
+	ok('header click lands on Profiles', ad.state.activeTab === 'profiles', ad.state.activeTab);
+	ok('header click opens the drawer', texts().includes('New profile') && btn('Create profile') != null, texts());
+	ok('library pulled on demand at drawer open', texts().includes('Strategy library'), texts());
+	ok('every catalog entry renders as a card', cards().length === ENTRIES.length, [ cards().length, ENTRIES.length ]);
+	ok('empty draft: origin is honest', texts().includes('Origin: no words'), texts());
+	click(btn('Cancel'));
+	await tick();
+
+	/* ==== B. full cycle for every catalog word entry ==== */
+	for (const e of WORD_ENTRIES) {
+		click(btn('New profile'));
+		await tick();
+		const card = cardByTitle(e.title);
+		ok(`card "${e.id}" renders with its title`, card != null, e.title);
+		click(cardBtn(card, 'Use'));
+		await tick();
+		ok(`Use fills the draft words (${e.id})`,
+			ad.state.profiles.draft.wordsText === e.words.join('\n'), ad.state.profiles.draft.wordsText);
+		ok(`Use sets the draft bookmark (${e.id})`, ad.state.profiles.draft.preset === e.id, ad.state.profiles.draft.preset);
+		ok(`Use sets the draft proto (${e.id})`, ad.state.profiles.draft.proto.join(',') === e.proto, ad.state.profiles.draft.proto);
+		type(inputByPh('Profile name'), 'Lib ' + e.id);
+		click(btn('Create profile'));
+		await tick();
+		const sid = 'prof_lib_' + e.id.replace(/[^a-z0-9]+/g, '_'); /* the slug contract */
+		ok(`created (${e.id})`, stagedSids().includes(sid), stagedSids());
+		ok(`words byte-exact from the catalog (${e.id})`,
+			JSON.stringify(uciGet(sid, 'strategy_words')) === JSON.stringify(e.words), uciGet(sid, 'strategy_words'));
+		ok(`preset bookmark staged (${e.id})`, uciGet(sid, 'preset') === e.id, uciGet(sid, 'preset'));
+		ok(`proto staged (${e.id})`, uciGet(sid, 'proto') === e.proto, uciGet(sid, 'proto'));
+	}
+
+	/* ==== C. filters: protocol buttons + the symptom select ==== */
+	click(btn('New profile'));
+	await tick(); await tick();
+	const sel = selects()[0];
+	ok('symptom select carries all + the five catalog symptoms',
+		sel && sel.children.length === CAT.symptoms.length + 1, sel && sel.children.length);
+	fire(sel, 'change', { target: { value: 'site-opens-nothing' } });
+	await tick();
+	ok('symptom filter narrows the cards', cards().length ===
+		ENTRIES.filter((e) => (e.use_when || []).indexOf('site-opens-nothing') >= 0).length, cards().length);
+	fire(selects()[0], 'change', { target: { value: 'all' } });
+	await tick();
+	click(protoFilterBtn('QUIC'));
+	await tick();
+	ok('proto filter QUIC narrows the cards', cards().length ===
+		ENTRIES.filter((e) => e.proto === 'quic').length, cards().length);
+	fire(selects()[0], 'change', { target: { value: 'site-opens-nothing' } });
+	await tick();
+	ok('empty filter combination hints honestly', texts().includes('No library entries match the filters.'), texts());
+	/* reset both filters - the D section needs the full catalog again */
+	fire(selects()[0], 'change', { target: { value: 'all' } });
+	await tick();
+	click(protoFilterBtn('All'));
+	await tick();
+	ok('filters reset restores the cards', cards().length === ENTRIES.length, cards().length);
+	click(btn('Cancel'));
+	await tick();
+
+	/* ==== D. informational entries: description-only cards ==== */
+	click(btn('New profile'));
+	await tick(); await tick();
+	const infoEntry = ENTRIES.find((e) => e.words === null);
+	const infoCard = cardByTitle(infoEntry.title);
+	ok('informational card renders', infoCard != null, infoEntry.title);
+	ok('informational card carries the description-only hint',
+		flat(infoCard).includes('Description only - the bare function carries no fooling'), flat(infoCard));
+	ok('informational card has no Use button', cardBtn(infoCard, 'Use') == null);
+	ok('word entries carry Use', cardBtn(cardByTitle(WORD_ENTRIES[0].title), 'Use') != null);
+
+	/* ==== E. note staging + the origin line on a created profile ==== */
+	click(cardBtn(cardByTitle(WORD_ENTRIES[0].title), 'Use'));
+	await tick();
+	type(inputByPh('Profile name'), 'Noted');
+	type(inputByPh(NOTE_PH), 'my test note');
+	ok('origin line: from library', texts().includes('Origin: from library: TLS over TCP (generic)'), texts());
+	click(btn('Create profile'));
+	await tick();
+	ok('note staged', uciGet('prof_noted', 'note') === 'my test note', uciGet('prof_noted', 'note'));
+	const editBtns = () => findAll(ad.state.bodyNode, (n) => n.tag === 'button' && flat(n) === 'Edit');
+	click(editBtns()[editBtns().length - 1]); /* the last row = prof_noted */
+	await tick();
+	ok('edit note prefilled from the stored option', inputByPh(NOTE_PH).value === 'my test note', inputByPh(NOTE_PH).value);
+	ok('edit origin chip: from library', chips().includes('from library: TLS over TCP (generic)'), chips());
+	ok('advanced header carries the word count', texts().includes('3 word(s)'), texts());
+	/* an emptied note removes the option (no `option note ''` noise) */
+	type(inputByPh(NOTE_PH), '');
+	ok('empty note removes the option', uciGet('prof_noted', 'note') === null, uciGet('prof_noted', 'note'));
+	type(inputByPh(NOTE_PH), 'updated note');
+	ok('note restaged', uciGet('prof_noted', 'note') === 'updated note', uciGet('prof_noted', 'note'));
+
+	/* ==== F. origin derivation: modified / custom ==== */
+	click(advBtn());
+	await tick();
+	let ta = textareas()[0];
+	type(ta, '--filter-tcp=443\n--payload=tls_client_hello\n--lua-desync=multisplit:pos=3\n');
+	fire(ta, 'change', { target: { value: ta.value } });
+	await tick();
+	ok('diverged words -> modified chip', chips().includes('modified'), chips());
+	ok('origin line: modified + the bookmark', texts().includes('Origin: modified (bookmark: TLS over TCP (generic))'), texts());
+	ok('the bookmark option stays stored', uciGet('prof_noted', 'preset') === 'tls-split', uciGet('prof_noted', 'preset'));
+	click(btn('Close'));
+	await tick();
+	click(btn('New profile'));
+	await tick();
+	click(advBtn());
+	await tick();
+	ta = textareas()[0];
+	type(ta, '--filter-tcp=443\n--payload=tls_client_hello\n--lua-desync=multisplit:pos=3\n');
+	fire(ta, 'change', { target: { value: ta.value } });
+	await tick();
+	ok('no bookmark -> custom chip', chips().includes('custom'), chips());
+	ok('origin line: custom', texts().includes('Origin: custom'), texts());
+	type(inputByPh('Profile name'), 'Manual');
+	click(btn('Create profile'));
+	await tick();
+	ok('manual profile has no preset option', uciGet('prof_manual', 'preset') === null, uciGet('prof_manual', 'preset'));
+
+	/* ==== G. two-step Use on an existing profile (arm is per entry) ==== */
+	click(editBtn(0)); /* first row = prof_lib_tls_split (staged words) */
+	await tick();
+	const qcard = cardByTitle('Flood fakes next to the QUIC initial');
+	click(cardBtn(qcard, 'Use'));
+	await tick();
+	ok('Use arms on staged words (no silent overwrite)',
+		texts().includes('Confirm: replace words with "QUIC over UDP (generic)"?'), texts());
+	click(cardBtn(cardByTitle('Flood fakes next to the QUIC initial'),
+		'Confirm: replace words with "QUIC over UDP (generic)"?')); /* the arm re-render rebuilt the cards */
+	await tick();
+	ok('armed Use replaced the words', JSON.stringify(uciGet('prof_lib_tls_split', 'strategy_words')) ===
+		JSON.stringify(ENTRIES.find((e) => e.id === 'quic-fake').words), uciGet('prof_lib_tls_split', 'strategy_words'));
+	ok('armed Use moved the bookmark', uciGet('prof_lib_tls_split', 'preset') === 'quic-fake', uciGet('prof_lib_tls_split', 'preset'));
+	click(btn('Close'));
+	await tick();
+
+	/* ==== H. degradation: an old CLI - hint + tier-0 presets, raw editor ==== */
+	presetsMode = 'old';
+	SERVER = freshServer();
+	UCI = makeUci(SERVER);
+	ad = loadCore();
+	v = loadView(ad);
+	await v.load();
+	v.render();
+	await ad.refresh(); ad.update();
+	ad.switchTab('profiles');
+	await tick(); await tick();
+	click(btn('New profile'));
+	await tick(); await tick();
+	ok('degraded: the library hint shows', texts().includes('Library unavailable - update the package'), texts());
+	ok('degraded: the tier-0 generic presets still answer',
+		btn('TLS over TCP (generic)') != null && btn('QUIC over UDP (generic)') != null);
+	ok('degraded: no cards', cards().length === 0, cards().length);
+	click(btn('TLS over TCP (generic)'));
+	await tick();
+	ok('degraded: the tier-0 preset fills the draft', ad.state.profiles.draft.wordsText ===
+		'--filter-tcp=443\n--payload=tls_client_hello\n--lua-desync=multisplit:pos=midsld', ad.state.profiles.draft.wordsText);
+	type(inputByPh('Profile name'), 'Old CLI');
+	click(btn('Create profile'));
+	await tick();
+	ok('degraded: the raw path still creates the profile', stagedSids().includes('prof_old_cli'), stagedSids());
+	ok('degraded: the tier-0 bookmark still stages (entry resolvable)', uciGet('prof_old_cli', 'preset') === 'tls-split', uciGet('prof_old_cli', 'preset'));
+	click(editBtn(0));
+	await tick();
+	ok('degraded: origin chip falls back to the tier-0 entry', chips().includes('from library: TLS over TCP (generic)'), chips());
+	click(advBtn());
+	await tick();
+	ta = textareas()[0];
+	type(ta, '--filter-udp=443\n--payload=quic_initial\n--lua-desync=fake:repeats=3\n');
+	fire(ta, 'change', { target: { value: ta.value } });
+	await tick();
+	ok('degraded: diverged words -> modified (compared against the tier-0 entry)', chips().includes('modified'), chips());
+	click(btn('Close'));
+	await tick();
+	click(btn('New profile'));
+	await tick();
+	click(advBtn());
+	await tick();
+	ta = textareas()[0];
+	type(ta, '--filter-tcp=443\n--payload=tls_client_hello\n--lua-desync=multisplit:pos=3\n');
+	fire(ta, 'change', { target: { value: ta.value } });
+	await tick();
+	ok('degraded: manual profile without a bookmark derives custom', chips().includes('custom'), chips());
+	type(inputByPh('Profile name'), 'Bare');
+	click(btn('Create profile'));
+	await tick();
+	ok('degraded: manual profile has no preset option', uciGet('prof_bare', 'preset') === null, uciGet('prof_bare', 'preset'));
+
+	/* ==== I. an unavailable fetch retries on the next drawer open ==== */
+	presetsMode = 'ok';
+	click(btn('New profile')); /* the sticky-unavailable state retries here */
+	await tick(); await tick();
+	ok('unavailable retries on the next drawer open', cards().length === ENTRIES.length, cards().length);
+	click(btn('Cancel'));
+	await tick();
 });
 
 /* ==================== #127 strategy library sync ==================== */

@@ -647,6 +647,39 @@ metadata-only except for its name). Live proof: tests/test-policies.sh
 verbatim; the in-group probe matches the group-bound policy while the
 out-group and list-miss probes fall through to the catch-all.
 
+### 7.6 the strategy library picker (#128)
+
+The Profiles drawer renders the shipped strategies.json catalog (#127)
+as cards - summary, symptoms, risk, the exact words - with protocol
+buttons and a symptom select as filters; entries without words render
+description-only (no "Use"). "Use" applies the entry's words+proto onto
+the drawer target (the new-profile draft or, two-step, an existing
+profile with staged words) and stores `profile.preset = <entry id>`;
+`profile.note` stages verbatim (an empty note removes the option).
+
+Origin contract: the drawer derives the words origin by comparing the
+current words against the bookmarked entry BYTE-EXACTLY - "from
+library" while they match, "modified" once they diverge, "custom"
+without a bookmark; the bookmark option itself is never rewritten by
+editing (it stays the origin hint). The derivation resolves entries
+through the fetched catalog, falling back to the drawer's tier-0
+PROFILE_PRESETS copy when the catalog is unavailable (an old CLI only
+carries the two tier-0 entries there).
+
+Availability contract: the catalog is pulled ON DEMAND through
+`presets --json` at drawer open - one exec per drawer open while it is
+unanswered, none while it keeps answering ('ok' is sticky for the page
+session; 'unavailable' retries on the next open). A dead exec, a
+non-zero exit (old CLI: usage on stderr, empty stdout) or a document
+that is not the #127 catalog degrades the section to "library
+unavailable - update the package" plus the tier-0 generic presets; the
+raw words editor keeps working (the #76/#80 degradation pattern). The
+words editor itself sits under a collapsed "Advanced: strategy words"
+section (word count + origin chip in the header); the header
+"+ New profile" button switches to Profiles with the drawer already
+open (the editor state is set before the tab render - one rebuild, no
+race).
+
 Verification contract: `tests/luci/run-tests.js` - the real view + core
 evaluated in node with stubbed LuCI globals (`view` / `poll` / `rpc` /
 `uci` / `ui` / `E` / `L` / `_`), covering every sub-tab (staging never

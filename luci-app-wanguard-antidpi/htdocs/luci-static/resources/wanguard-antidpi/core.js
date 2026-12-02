@@ -103,10 +103,17 @@ var state = {
 		dirty: false,     /* staged edits awaiting the apply pipeline */
 		origStrategy: null, /* committed strategy key at load time (restart-badge detect) */
 		deleteArm: null,  /* sid armed for the two-step profile delete */
-		editor: null,     /* drawer: { sid: 'new'|<sid>, presetArm: bool } or null */
-		draft: null,      /* new-profile drawer draft: { name, proto, wordsText, color } */
+		editor: null,     /* drawer: { sid: 'new'|<sid>, presetArm: <entry id>|false } or null */
+		draft: null,      /* new-profile drawer draft: { name, proto, wordsText, color,
+		                       note, preset } - note/preset ride the #128 library flow */
 		errors: {},       /* inline validation errors, per profile (and 'editor') */
-		inputs: {}        /* per-profile words textarea + name input texts */
+		inputs: {},       /* per-profile words textarea + name/note input texts */
+		library: null,    /* the #128 strategy library, pulled ON DEMAND through
+		                       `presets --json` at drawer open:
+		                       { status: 'loading'|'ok'|'unavailable', doc, error } */
+		libFilter: { proto: 'all', symptom: 'all' }, /* library card filters
+		                       (a preference - kept across drawer opens) */
+		advancedOpen: false /* the drawer's "Advanced: strategy words" collapse */
 	},
 	policies: {         /* Policies tab (#87): table + drawer staged editor */
 		loaded: false,    /* the uci config has been read at least once */
@@ -206,6 +213,8 @@ var CSS = [
 	".wg-ad-dot-gray { background:#6B7280; }",
 	".wg-ad-editor { background:rgba(128,128,128,.06); border:1px solid rgba(128,128,128,.3); border-left:4px solid rgba(128,128,128,.45); border-radius:6px; padding:1em; margin:0 0 .9em; }",
 	".wg-ad-presetrow { display:flex; gap:.5em; align-items:center; flex-wrap:wrap; margin:.4em 0; }",
+".wg-ad-libcard { margin:.5em 0; }",
+".wg-ad-libcard h4, .wg-ad-editor h4 { margin:.2em 0 .4em; }",
 	".wg-ad-words { width:100%; min-height:7em; font-family:monospace; font-size:.85em; white-space:pre; }",
 	".wg-ad-rowmenu { display:flex; gap:.5em; align-items:center; flex-wrap:wrap; padding:.3em 0 .45em .7em; margin-left:.4em; border-left:2px solid rgba(128,128,128,.35); }",
 	".wg-ad-polrow { cursor:grab; }",
@@ -2222,6 +2231,8 @@ function profilesModel() {
 			words: (Array.isArray(s.strategy_words) ? s.strategy_words : []).slice(),
 			enabled: (s.enabled != null) ? (s.enabled == '1') : true,
 			color: (typeof s.color == 'string' && PROFILE_COLORS[s.color]) ? s.color : 'gray',
+			note: (typeof s.note == 'string') ? s.note : '',
+			preset: (typeof s.preset == 'string') ? s.preset : '',
 			policies: profilesPolicyUse(s['.name'])
 		};
 	});
@@ -2377,6 +2388,107 @@ function profilesSetColor(sid, color) {
 	renderProfiles();
 }
 
+/* ---------- strategy library (#128) ---------- */
+
+/* the shipped strategies.json catalog (#127) is pulled ON DEMAND through
+ * `presets --json` when the drawer opens - one exec per drawer open while
+ * it is unanswered, none while it keeps answering ('ok' is sticky for the
+ * page session). An old CLI (usage error on stderr, empty stdout), a dead
+ * exec, or a document that is not the #127 catalog degrade to
+ * 'unavailable': the drawer shows the hint and the raw words editor keeps
+ * working (the next open retries once). */
+function profilesLibraryFetch() {
+	var lib = state.profiles.library;
+	if (lib && (lib.status == 'loading' || lib.status == 'ok'))
+		return;
+	state.profiles.library = { status: 'loading', doc: null, error: null };
+	callCli(CLI, [ 'presets', '--json' ]).then(function(res) {
+		var doc = null;
+		if (res && res.code == 0 && typeof res.stdout == 'string' && res.stdout.length) {
+			try { doc = JSON.parse(res.stdout); }
+			catch (e) {}
+		}
+		if (doc && doc.schema == 1 && Array.isArray(doc.symptoms) && Array.isArray(doc.strategies))
+			state.profiles.library = { status: 'ok', doc: doc, error: null };
+		else
+			state.profiles.library = { status: 'unavailable', doc: null, error:
+				(res && typeof res.stderr == 'string' && res.stderr.length)
+					? res.stderr.split('\n')[0].trim() : null };
+	}).catch(function() {
+		state.profiles.library = { status: 'unavailable', doc: null, error: null };
+	}).then(function() {
+		if (state.activeTab == 'profiles' && state.bodyNode)
+			renderProfiles();
+	});
+}
+
+/* one library entry by id: from the fetched catalog when it is alive,
+ * else from the tier-0 PROFILE_PRESETS fallback (byte-exact the first two
+ * catalog entries - the offline starting points on an old CLI). Entries
+ * without words are description-only and never resolve here. */
+function profilesLibraryEntry(pid) {
+	var lib = state.profiles.library;
+	if (lib && lib.status == 'ok' && Array.isArray(lib.doc.strategies)) {
+		for (var i = 0; i < lib.doc.strategies.length; i++) {
+			var e = lib.doc.strategies[i];
+			if (e.id == pid && Array.isArray(e.words))
+				return e;
+		}
+	}
+	for (var j = 0; j < PROFILE_PRESETS.length; j++) {
+		if (PROFILE_PRESETS[j].id == pid)
+			return PROFILE_PRESETS[j];
+	}
+	return null;
+}
+
+/* the words origin (the #128 chip contract): a stored preset bookmark
+ * compares against its library entry byte-exactly - "from library" while
+ * the words match, "modified" once they diverge, "custom" without a
+ * bookmark (or when the bookmarked entry cannot be compared - an old CLI
+ * only carries the tier-0 entries). */
+function profilesOriginOf(words, preset) {
+	if (!words.length)
+		return { key: 'empty', label: null };
+	var entry = preset ? profilesLibraryEntry(preset) : null;
+	if (entry && entry.words.join('\u0001') == words.join('\u0001'))
+		return { key: 'library', label: entry.label };
+	if (entry)
+		return { key: 'modified', label: entry.label };
+	return { key: 'custom', label: preset || null };
+}
+
+/* the note is UI metadata (never in the engine argv): staging is
+ * metadata-only (no restart-badge drift), an empty note removes the
+ * option (no `option note ''` noise in the config) */
+function profilesSetNote(sid, text) {
+	if (text.length)
+		uci.set('wanguard-antidpi', sid, 'note', text);
+	else
+		uci.remove('wanguard-antidpi', sid, 'note');
+	profilesMarkDirty();
+	/* no re-render: the input keeps the focus while typing */
+}
+
+function profilesToggleAdvanced() {
+	state.profiles.advancedOpen = !state.profiles.advancedOpen;
+	renderProfiles();
+}
+
+function profilesLibrarySetFilter(key, value) {
+	state.profiles.libFilter[key] = value;
+	renderProfiles();
+}
+
+/* the header "+ New profile" (#128): switch to Profiles with the drawer
+ * already open - the editor state is set first (profilesOpenEditor's own
+ * render no-ops off-tab) so the tab render carries it: one rebuild, no
+ * race */
+function profilesNewFromHeader() {
+	profilesOpenEditor('new');
+	switchTab('profiles');
+}
+
 /* create a profile from the drawer draft (name required, words must pass
  * the one-word-per-line validation - invalid input is never staged) */
 function profilesAddProfile() {
@@ -2409,6 +2521,12 @@ function profilesAddProfile() {
 		uci.set('wanguard-antidpi', sid, 'proto', d.proto.slice().sort().join(' '));
 	if (d.color && PROFILE_COLORS[d.color])
 		uci.set('wanguard-antidpi', sid, 'color', d.color);
+	/* the #128 library metadata: the note rides the draft verbatim, the
+	 * preset bookmark only stages when the entry is resolvable */
+	if (d.note && d.note.length)
+		uci.set('wanguard-antidpi', sid, 'note', d.note);
+	if (d.preset && profilesLibraryEntry(d.preset))
+		uci.set('wanguard-antidpi', sid, 'preset', d.preset);
 	state.profiles.editor = null;
 	state.profiles.draft = null;
 	profilesMarkDirty();
@@ -2442,12 +2560,17 @@ function profilesDeleteProfile(sid) {
 
 function profilesOpenEditor(sid) {
 	state.profiles.deleteArm = null;
+	state.profiles.advancedOpen = false;
 	if (sid == 'new')
-		state.profiles.draft = { name: '', proto: [], wordsText: '', color: 'blue' };
-	else
+		state.profiles.draft = { name: '', proto: [], wordsText: '', color: 'blue',
+			note: '', preset: null };
+	else {
 		delete state.profiles.inputs[sid + '.words'];
+		delete state.profiles.inputs[sid + '.note'];
+	}
 	state.profiles.editor = { sid: sid, presetArm: false };
 	delete state.profiles.errors.editor;
+	profilesLibraryFetch(); /* on demand (#128): the cards need the catalog */
 	renderProfiles();
 }
 
@@ -2458,15 +2581,14 @@ function profilesCloseEditor() {
 	renderProfiles();
 }
 
-/* apply a preset's words+proto onto the drawer target. In the new-profile
- * draft it just fills the form; on an existing profile it is a two-step
- * action when words are already staged (no silent overwrite). */
+/* apply a library entry's words+proto onto the drawer target (#128: the
+ * entry resolves through the fetched catalog, the tier-0 fallback covers
+ * an old CLI). The preset bookmark stages with the words. In the
+ * new-profile draft it just fills the form; on an existing profile it is
+ * a two-step action when words are already staged (no silent overwrite):
+ * the first click arms the exact entry, the second applies. */
 function profilesApplyPreset(pid) {
-	var preset = null;
-	PROFILE_PRESETS.forEach(function(p) {
-		if (p.id == pid)
-			preset = p;
-	});
+	var preset = profilesLibraryEntry(pid);
 	if (!preset)
 		return;
 	var ed = state.profiles.editor;
@@ -2475,18 +2597,20 @@ function profilesApplyPreset(pid) {
 	if (ed.sid == 'new') {
 		state.profiles.draft.wordsText = preset.words.join('\n');
 		state.profiles.draft.proto = preset.proto.split(' ').slice();
+		state.profiles.draft.preset = preset.id;
 		renderProfiles();
 		return;
 	}
 	var cur = uci.get('wanguard-antidpi', ed.sid, 'strategy_words');
 	var hasWords = (Array.isArray(cur) && cur.length > 0);
-	if (hasWords && !ed.presetArm) {
-		ed.presetArm = true;
+	if (hasWords && ed.presetArm != pid) {
+		ed.presetArm = pid;
 		renderProfiles();
 		return;
 	}
 	uci.set('wanguard-antidpi', ed.sid, 'strategy_words', preset.words.slice());
 	uci.set('wanguard-antidpi', ed.sid, 'proto', preset.proto);
+	uci.set('wanguard-antidpi', ed.sid, 'preset', preset.id);
 	delete state.profiles.inputs[ed.sid + '.words'];
 	ed.presetArm = false;
 	profilesMarkDirty();
@@ -2681,20 +2805,168 @@ function profilesProtoRowOf(current, onToggle) {
 	return row;
 }
 
-function profilesPresetRow(armed) {
+function profilesPresetRow() {
+	var edv = ed();
 	var row = E('div', { 'class': 'wg-ad-presetrow' }, [
 		E('span', { 'class': 'wg-ad-hint' }, [ _('Generic presets (starting points - tune in the words editor):') ])
 	]);
 	PROFILE_PRESETS.forEach(function(p) {
+		var armed = (edv.presetArm == p.id);
 		row.appendChild(E('button', {
 			'class': 'btn cbi-button',
 			'title': p.words.join('\n'),
 			'click': ui.createHandlerFn(null, function() { profilesApplyPreset(p.id); })
-		}, [ (armed && ed().sid != 'new')
+		}, [ (armed && edv.sid != 'new')
 			? _('Confirm: replace words with "%s"?').format(p.label)
 			: p.label ]));
 	});
 	return row;
+}
+
+/* the origin chip (#128): from library / modified / custom / no words -
+ * "modified" derives from a byte-exact words comparison against the
+ * bookmarked library entry, never from a stored flag */
+function profilesOriginChip(words, preset) {
+	var o = profilesOriginOf(words, preset);
+	if (o.key == 'library')
+		return chipEl({ cls: 'wg-ad-chip-ok', label: _('from library: %s').format(o.label) });
+	if (o.key == 'modified')
+		return chipEl({ cls: 'wg-ad-chip-warn', label: _('modified'),
+			title: _('The words differ from the library entry "%s" - the bookmark stays as the origin hint.').format(o.label || '') });
+	if (o.key == 'custom')
+		return chipEl({ cls: 'wg-ad-chip-muted', label: _('custom'),
+			title: o.label ? _('A preset bookmark to "%s" stays stored.').format(o.label) : '' });
+	return chipEl({ cls: 'wg-ad-chip-muted', label: _('no words') });
+}
+
+/* the same derivation, prose form - the origin line under the note */
+function profilesOriginText(words, preset) {
+	var o = profilesOriginOf(words, preset);
+	if (o.key == 'library')
+		return _('Origin: from library: %s').format(o.label);
+	if (o.key == 'modified')
+		return _('Origin: modified (bookmark: %s)').format(o.label || '-');
+	if (o.key == 'custom')
+		return o.label ? _('Origin: custom (bookmark: %s)').format(o.label) : _('Origin: custom');
+	return _('Origin: no words');
+}
+
+/* the library filter row (#128): protocol toggle buttons + the symptom
+ * select (the five catalog symptoms with their plain-language labels) */
+function profilesLibraryFilterRow() {
+	var f = state.profiles.libFilter;
+	var row = E('div', { 'class': 'wg-ad-formrow' }, [
+		E('span', { 'class': 'wg-ad-hint' }, [ _('Filter:') ])
+	]);
+	[ [ 'all', _('All') ], [ 'tcp', 'TCP' ], [ 'quic', 'QUIC' ] ].forEach(function(t) {
+		row.appendChild(E('button', {
+			'class': 'btn cbi-button' + ((f.proto == t[0]) ? ' wg-ad-modebtn-active' : ''),
+			'click': ui.createHandlerFn(null, function() { profilesLibrarySetFilter('proto', t[0]); })
+		}, [ t[1] ]));
+	});
+	var sel = E('select', {
+		'change': function(ev) { profilesLibrarySetFilter('symptom', ev.target.value); }
+	});
+	sel.appendChild(E('option', { 'value': 'all' }, [ _('All symptoms') ]));
+	(state.profiles.library.doc.symptoms || []).forEach(function(s) {
+		sel.appendChild(E('option', { 'value': s.id }, [ s.label ]));
+	});
+	sel.value = f.symptom;
+	row.appendChild(sel);
+	return row;
+}
+
+/* one library card (#128): title, proto/risk/family chips, the use-when
+ * symptoms in plain language, the summary, the words strip; "Use" applies
+ * the entry onto the drawer target (two-step confirm on a profile with
+ * staged words). Entries without words render description-only: the bare
+ * engine functions carry no fooling, their usable forms need
+ * expert-provided words in the Advanced editor. */
+function profilesLibraryCard(entry) {
+	var edv = ed();
+	var symptoms = (state.profiles.library.doc && state.profiles.library.doc.symptoms) || [];
+	var card = E('div', { 'class': 'wg-ad-panel wg-ad-libcard' });
+	var head = E('div', { 'class': 'wg-ad-chips' }, [
+		E('strong', {}, [ entry.title || entry.label ])
+	]);
+	head.appendChild(chipEl({ cls: 'wg-ad-chip-muted', label: (entry.proto == 'quic') ? 'QUIC' : 'TCP' }));
+	head.appendChild(chipEl({
+		cls: (entry.risk == 'low') ? 'wg-ad-chip-ok' : 'wg-ad-chip-warn',
+		label: _('risk: %s').format(entry.risk || '?')
+	}));
+	if (entry.family)
+		head.appendChild(chipEl({ cls: 'wg-ad-chip-muted', label: entry.family }));
+	card.appendChild(head);
+	var when = [];
+	(entry.use_when || []).forEach(function(sid) {
+		for (var i = 0; i < symptoms.length; i++) {
+			if (symptoms[i].id == sid) {
+				when.push(symptoms[i].label);
+				return;
+			}
+		}
+		when.push(sid);
+	});
+	if (when.length)
+		card.appendChild(E('p', { 'class': 'wg-ad-hint' }, [ _('Try when: %s').format(when.join('; ')) ]));
+	card.appendChild(E('p', {}, [ entry.summary || '' ]));
+	if (Array.isArray(entry.words)) {
+		var strip = E('div', { 'class': 'wg-ad-chips' });
+		entry.words.forEach(function(w) {
+			strip.appendChild(E('span', { 'class': 'wg-ad-chip wg-ad-word' }, [ w ]));
+		});
+		card.appendChild(strip);
+		card.appendChild(E('div', { 'class': 'wg-ad-actions' }, [
+			E('button', {
+				'class': 'btn cbi-button cbi-button-action',
+				'title': entry.words.join('\n'),
+				'click': ui.createHandlerFn(null, function() { profilesApplyPreset(entry.id); })
+			}, [ (edv.presetArm == entry.id && edv.sid != 'new')
+				? _('Confirm: replace words with "%s"?').format(entry.label)
+				: _('Use') ])
+		]));
+	}
+	else {
+		card.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+			_('Description only - the bare function carries no fooling; its usable forms need expert-provided words in Advanced.')
+		]));
+	}
+	return card;
+}
+
+/* the drawer's library section (#128): the fetched cards with the filters
+ * while the catalog answers; the loading hint or the unavailable warning
+ * plus the tier-0 generic-preset row otherwise (the raw editor always
+ * keeps working). */
+function profilesLibrarySection() {
+	var lib = state.profiles.library;
+	var wrap = E('div', {});
+	if (lib && lib.status == 'ok') {
+		var doc = lib.doc;
+		var entries = (doc.strategies || []).filter(function(e) {
+			var okProto = (state.profiles.libFilter.proto == 'all') ||
+				(e.proto == state.profiles.libFilter.proto);
+			var okSymptom = (state.profiles.libFilter.symptom == 'all') ||
+				(Array.isArray(e.use_when) && e.use_when.indexOf(state.profiles.libFilter.symptom) >= 0);
+			return okProto && okSymptom;
+		});
+		wrap.appendChild(E('h4', {}, [ _('Strategy library') ]));
+		wrap.appendChild(profilesLibraryFilterRow());
+		if (!entries.length)
+			wrap.appendChild(E('p', { 'class': 'wg-ad-hint' }, [ _('No library entries match the filters.') ]));
+		entries.forEach(function(e) {
+			wrap.appendChild(profilesLibraryCard(e));
+		});
+		return wrap;
+	}
+	if (lib && lib.status == 'loading')
+		wrap.appendChild(E('p', { 'class': 'wg-ad-hint' }, [ _('Loading the strategy library…') ]));
+	else
+		wrap.appendChild(chipEl({ cls: 'wg-ad-chip-warn',
+			label: _('Library unavailable - update the package'),
+			title: (lib && lib.error) || _('the presets surface did not answer with a catalog') }));
+	wrap.appendChild(profilesPresetRow());
+	return wrap;
 }
 
 /* the drawer target: either the new-profile draft or an existing section */
@@ -2740,7 +3012,40 @@ function profilesEditorPanel(m) {
 	nameInput.value = nameVal();
 	panel.appendChild(E('div', { 'class': 'wg-ad-addrow' }, [ nameInput ]));
 
-	/* proto + presets */
+	/* note (#128): UI metadata for future you - never in the engine argv */
+	var noteVal, onNote;
+	if (isNew) {
+		noteVal = function() { return state.profiles.draft.note || ''; };
+		onNote = function(v) { state.profiles.draft.note = v; };
+	}
+	else {
+		noteVal = function() {
+			var t = state.profiles.inputs[p.sid + '.note'];
+			return (t == null) ? (p.note || '') : t;
+		};
+		onNote = function(v) {
+			state.profiles.inputs[p.sid + '.note'] = v;
+			profilesSetNote(p.sid, v);
+		};
+	}
+	var noteInput = E('input', {
+		'type': 'text',
+		'placeholder': _('Note (optional - a remark for future you)'),
+		'input': function(ev) { onNote(ev.target.value); }
+	});
+	noteInput.value = noteVal();
+	panel.appendChild(E('div', { 'class': 'wg-ad-addrow' }, [ noteInput ]));
+
+	/* the words origin (the same derivation drives the advanced chip):
+	 * from the library while the words match the bookmark, modified /
+	 * custom otherwise (#128) */
+	var originWords = isNew
+		? profilesParseWords(state.profiles.draft.wordsText).words
+		: p.words;
+	var originPreset = isNew ? state.profiles.draft.preset : p.preset;
+	panel.appendChild(E('p', { 'class': 'wg-ad-hint' }, [ profilesOriginText(originWords, originPreset) ]));
+
+	/* proto */
 	var protoVal = isNew
 		? function() { return state.profiles.draft.proto; }
 		: function() { return p.proto; };
@@ -2753,41 +3058,59 @@ function profilesEditorPanel(m) {
 		}
 		: function(tok) { profilesToggleProto(p.sid, tok, p.proto.indexOf(tok) < 0); };
 	panel.appendChild(profilesProtoRowOf(protoVal(), protoToggle));
-	panel.appendChild(profilesPresetRow(edv.presetArm));
 
-	/* words */
+	/* the strategy library (#128): the fetched catalog cards (filters +
+	 * Use) while `presets --json` answers; the loading hint or the
+	 * unavailable warning plus the tier-0 generic presets otherwise */
+	panel.appendChild(profilesLibrarySection());
+
+	/* words - the Advanced collapse (#128): collapsed by default (the
+	 * library cards are the primary path), the header carries the word
+	 * count and the origin chip; manual editing happens here */
 	var wordsVal = isNew
 		? function() { return state.profiles.draft.wordsText; }
 		: function() {
 			var t = state.profiles.inputs[p.sid + '.words'];
 			return (t == null) ? p.words.join('\n') : t;
 		};
-	var wordsInput = E('textarea', {
-		'class': 'wg-ad-words',
-		'spellcheck': 'false',
-		'placeholder': _('--filter-tcp=443\n--payload=tls_client_hello\n--lua-desync=…'),
-		'input': function(ev) {
-			if (isNew)
-				state.profiles.draft.wordsText = ev.target.value;
-			else
-				state.profiles.inputs[p.sid + '.words'] = ev.target.value;
-		},
-		'change': function(ev) {
-			if (isNew) {
-				state.profiles.draft.wordsText = ev.target.value;
-				renderProfiles();
+	var advHead = E('div', { 'class': 'wg-ad-formrow' }, [
+		E('button', {
+			'class': 'btn cbi-button',
+			'click': ui.createHandlerFn(null, profilesToggleAdvanced)
+		}, [ (state.profiles.advancedOpen ? '▾ ' : '▸ ') + _('Advanced: strategy words') ])
+	]);
+	advHead.appendChild(chipEl({ cls: 'wg-ad-chip-muted',
+		label: '%d word(s)'.format(originWords.length) }));
+	advHead.appendChild(profilesOriginChip(originWords, originPreset));
+	panel.appendChild(advHead);
+	if (state.profiles.advancedOpen) {
+		var wordsInput = E('textarea', {
+			'class': 'wg-ad-words',
+			'spellcheck': 'false',
+			'placeholder': _('--filter-tcp=443\n--payload=tls_client_hello\n--lua-desync=…'),
+			'input': function(ev) {
+				if (isNew)
+					state.profiles.draft.wordsText = ev.target.value;
+				else
+					state.profiles.inputs[p.sid + '.words'] = ev.target.value;
+			},
+			'change': function(ev) {
+				if (isNew) {
+					state.profiles.draft.wordsText = ev.target.value;
+					renderProfiles();
+				}
+				else {
+					state.profiles.inputs[p.sid + '.words'] = ev.target.value;
+					profilesSetWords(p.sid);
+				}
 			}
-			else {
-				state.profiles.inputs[p.sid + '.words'] = ev.target.value;
-				profilesSetWords(p.sid);
-			}
-		}
-	});
-	wordsInput.value = wordsVal();
-	panel.appendChild(wordsInput);
-	panel.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
-		_('One strategy word per line (the nfqws2 argv grammar - each line becomes one engine argument).')
-	]));
+		});
+		wordsInput.value = wordsVal();
+		panel.appendChild(wordsInput);
+		panel.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+			_('One strategy word per line (the nfqws2 argv grammar - each line becomes one engine argument).')
+		]));
+	}
 
 	/* color + enabled */
 	var colorVal = isNew ? state.profiles.draft.color : p.color;
@@ -4361,6 +4684,12 @@ return L.Class.extend({
 	profilesPolicyUse: profilesPolicyUse,
 	profilesProtoOfWords: profilesProtoOfWords,
 	PROFILE_PRESETS: PROFILE_PRESETS,
+	profilesLibraryFetch: profilesLibraryFetch,
+	profilesLibraryEntry: profilesLibraryEntry,
+	profilesOriginOf: profilesOriginOf,
+	profilesNewFromHeader: profilesNewFromHeader,
+	profilesToggleAdvanced: profilesToggleAdvanced,
+	profilesLibrarySetFilter: profilesLibrarySetFilter,
 	renderProfiles: renderProfiles,
 	buildProfilesView: buildProfilesView,
 	profilesOpenEditor: profilesOpenEditor,

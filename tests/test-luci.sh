@@ -351,6 +351,27 @@ grep -qF '"dup-entry"' /tmp/luci-presets.out \
 cp /tmp/luci-strategies.bak /usr/share/wanguard-antidpi/strategies.json
 "$CLI" presets >/dev/null \
 	|| fail "presets must go green again on the restored catalog"
+# the #128 library picker: the drawer pulls the catalog on demand through
+# the presets surface, degrades to the tier-0 presets + the raw editor on
+# an old CLI, and stages the note/preset metadata with the words
+grep -qF "'presets', '--json'" "$CORE" \
+	|| fail "the library picker lost the on-demand presets surface (#128)"
+grep -qF "profilesLibraryFetch" "$CORE" \
+	|| fail "the library picker lost its fetch path (#128)"
+grep -qF "profilesLibraryEntry" "$CORE" \
+	|| fail "the library picker lost the entry lookup (cards + tier-0 fallback) (#128)"
+grep -qF "profilesNewFromHeader" "$CORE" \
+	|| fail "the header + New profile button lost its navigation path (#128)"
+grep -qF "profilesNewFromHeader" "$VIEW" \
+	|| fail "the header + New profile button is not wired to the core (#128)"
+grep -qF "Library unavailable - update the package" "$CORE" \
+	|| fail "the library degradation hint is gone (#128)"
+grep -qF "Advanced: strategy words" "$CORE" \
+	|| fail "the advanced words collapse is gone (#128)"
+grep -qF "'wanguard-antidpi', sid, 'note'" "$CORE" \
+	|| fail "the note metadata staging is gone (#128)"
+grep -qF "'wanguard-antidpi', sid, 'preset'" "$CORE" \
+	|| fail "the preset bookmark staging is gone (#128)"
 grep -qF "Open profiles" "$CORE" \
 	|| fail "the Overview strategy card lost the Open profiles affordance (#85)"
 # the #87 policies page: table (priority/match/strategy/state/menu), the

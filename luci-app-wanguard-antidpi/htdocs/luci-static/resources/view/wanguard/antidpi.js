@@ -5,7 +5,8 @@
  * installed; in standalone mode this package owns the only menu content.
  *
  * Scaffold shape (issue #80): header with the two placeholder actions
- * (Service settings / + New profile — disabled until their own stages),
+ * (Service settings placeholder / + New profile - live since #128: the
+ * Profiles tab + the new-profile drawer),
  * the chips row fed by ONE `wanguard-antidpi status --json` exec (#76) and
  * the seven sub-tab frames (Overview / Profiles / Policies / Domain lists /
  * Sources / Tunnel protection / Tests & Logs — content per tab lands with
@@ -27,8 +28,9 @@ return view.extend({
 	},
 
 	render: function() {
-		/* header (concept mock): title + subtitle on the left, the two
-		 * stage-placeholder actions on the right */
+		/* header (concept mock): title + subtitle on the left, the
+		 * Service settings placeholder and the live "+ New profile"
+		 * on the right */
 		var header = E('div', { 'class': 'wg-ad-head' }, [
 			E('div', {}, [
 				E('h2', { 'style': 'margin:0; display:inline' }, [ _('Anti-DPI') ]),
@@ -41,10 +43,10 @@ return view.extend({
 					'disabled': '',
 					'title': _('Service settings arrive in a later release')
 				}, [ _('Service settings') ]),
+				/* live since #128: Profiles tab + the new-profile drawer */
 				E('button', {
 					'class': 'btn cbi-button cbi-button-action',
-					'disabled': '',
-					'title': _('Profile management arrives in a later release')
+					'click': ui.createHandlerFn(null, function() { ad.profilesNewFromHeader(); })
 				}, [ '+ ' + _('New profile') ])
 			])
 		]);
