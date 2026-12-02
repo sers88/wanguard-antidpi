@@ -50,6 +50,10 @@
  *     CLI, copy through the execCommand degradation, logread-absent and
  *     rpc-failure degradation keeping the snapshot), uci load failure
  *     degradation per tab.
+ *   - #127 Strategy library: the shipped catalog (router/strategies.json)
+ *     is the single source - the tier-0 PROFILE_PRESETS copy in core.js
+ *     and the README prose stay byte-identical to it, the catalog shape
+ *     (6 word entries + 5 informational) is pinned
  *
  * The status document is built DYNAMICALLY from the committed UCI store
  * (the #87 smoke lesson: a mutable hand-built doc breaks the apply-cycle
@@ -2652,6 +2656,57 @@ suite('#88 tests: counters delta, debug toggle, log viewer, degradations', async
 	ok('counters still alive on uci failure', texts().includes('Queue counters'), texts());
 	ok('log card still alive on uci failure', texts().includes('Syslog tail'), texts());
 	ok('validation still alive on uci failure', btn('Run checks') != null);
+});
+
+/* ==================== #127 strategy library sync ==================== */
+
+/* the catalog (router/strategies.json) is the single source for the preset
+ * words since #127; the drawer's tier-0 PROFILE_PRESETS copy and the README
+ * prose must stay byte-identical to it. test-profiles [10] engine-proves
+ * every catalog word entry; this suite pins the data-level three-way sync */
+function presetWordsFromCore(src, id) {
+	/* extract a PROFILE_PRESETS words array literal from core.js by the
+	 * preset id (the arrays may span lines; elements are single-quoted) */
+	const at = src.indexOf(`id: '${id}'`);
+	if (at < 0)
+		return null;
+	const from = src.indexOf('words: [', at);
+	if (from < 0)
+		return null;
+	const to = src.indexOf(']', from);
+	if (to < 0)
+		return null;
+	return src.slice(from + 8, to).split(',')
+		.map((s) => s.trim().replace(/^'|'$/g, ''))
+		.filter((s) => s.length > 0);
+}
+
+suite('#127 strategy library: catalog <-> core.js <-> README byte-exact sync', async () => {
+	const cat = JSON.parse(fs.readFileSync(path.join(REPO, 'router', 'strategies.json'), 'utf8'));
+	const readme = fs.readFileSync(path.join(REPO, 'README.md'), 'utf8');
+	ok('catalog schema is 1', cat.schema === 1, cat.schema);
+	const strategies = Array.isArray(cat.strategies) ? cat.strategies : [];
+	ok('catalog carries 11 entries (6 with words + 5 informational)',
+		strategies.length === 11, strategies.length);
+	const withWords = strategies.filter((s) => Array.isArray(s.words));
+	const info = strategies.filter((s) => s.words === null);
+	ok('6 entries with words', withWords.length === 6, withWords.map((s) => s.id).join(','));
+	ok('5 informational entries (words: null)', info.length === 5, info.map((s) => s.id).join(','));
+	const find = (id) => strategies.find((s) => s.id === id) || null;
+	for (const [id, label] of [
+		['tls-split', 'TLS over TCP (generic)'],
+		['quic-fake', 'QUIC over UDP (generic)'],
+	]) {
+		const e = find(id);
+		ok(`catalog keeps the tier-0 id ${id} byte-exact`, e != null && e.label === label,
+			e ? e.label : 'missing');
+		const coreWords = presetWordsFromCore(CORE_SRC, id);
+		ok(`core.js PROFILE_PRESETS words == catalog words (${id})`,
+			coreWords != null && e != null && JSON.stringify(coreWords) === JSON.stringify(e.words),
+			JSON.stringify(coreWords));
+		for (const w of (e && e.words) || [])
+			ok(`README keeps the word ${w} (${id})`, readme.includes(w), w);
+	}
 });
 
 /* ==================== runner ==================== */

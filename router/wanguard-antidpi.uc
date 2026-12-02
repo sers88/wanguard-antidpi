@@ -75,6 +75,16 @@
 //                   (default 50); filtering and the tail bound run on the
 //                   router, the browser never pulls the raw ring. Degraded
 //                   (available=false) when no syslogd is running
+//   presets [--json]  the strategy library as package data (issue #127):
+//                   loads the shipped strategies.json catalog, lints it
+//                   (schema, unique ids, single argv words, --payload=
+//                   before --lua-desync= per block, proto matching the
+//                   filter words, risk enum, use_when within symptoms)
+//                   and prints it - human list by default, the whole
+//                   validated document with --json. Any lint violation
+//                   exits 1 naming the entry; a missing file exits 1
+//                   asking for the package. Read-only: words live in UCI,
+//                   the catalog only DESCRIBES what the engine can do
 //
 // DRYRUN contract: WANGUARD_ANTIDPI_DRYRUN=1 makes every state-changing
 // command print what it would do, touch nothing, exit 0. This is how the
@@ -96,6 +106,11 @@ const TABLE = 'wanguard_antidpi';
 const CONF = 'wanguard-antidpi';
 const ENGINE = '/usr/bin/nfqws2';
 const STAMP = BASE + '/version';
+
+// Strategy library (issue #127): the catalog ships as package DATA and
+// updates with the package - never user state, never in /etc. The UI pulls
+// it on demand; UCI stays the only place the user's words live in.
+const STRATEGIES = BASE + '/strategies.json';
 
 // mihomo routing-mark integration (issue #60): the scope mark is a frozen
 // contract (docs/ARCHITECTURE.md) - it belongs to wanguard-antidpi and is
@@ -2345,6 +2360,198 @@ function status_events_info() {
 /* the Tests & Logs surface (#88): the same syslog tail as the status
  * events, with the UI's filter selection and a UI-chosen (clamped) tail.
  * Read-only, DRYRUN-free. */
+// ---------------------------------------------------------------------------
+// Strategy library (issue #127): the shipped strategies.json catalog as
+// data. `presets` loads + lints + prints it; --json emits the whole
+// validated document for the LuCI picker. Every violation dies naming the
+// entry: a broken catalog must fail visibly, never serve half-true presets
+// (the words are starting points, the render contract above stays the only
+// thing that can put them into the engine argv).
+// ---------------------------------------------------------------------------
+
+const PRESET_RISK = [ 'low', 'medium', 'high' ];
+
+function presets_proto_tokens(v) {
+	// proto is UI metadata in the package convention (load_profiles): a
+	// space-separated token list of 'tcp' / 'quic' ('quic' = UDP 443 -
+	// the only UDP traffic the queue ever sees)
+	if (type(v) != 'string' || length(v) == 0)
+		return null;
+	let toks = [];
+	let parts = split(v, ' ');
+	if (type(parts) != 'array')
+		return null;
+	for (let i = 0; i < length(parts); i++) {
+		if (length(parts[i]) == 0)
+			continue;
+		if (parts[i] != 'tcp' && parts[i] != 'quic')
+			return null;
+		push(toks, parts[i]);
+	}
+	return (length(toks) > 0) ? toks : null;
+}
+
+function presets_lint_entry(e, n, syms, seen) {
+	// one catalog entry; dies naming the entry on any violation
+	if (type(e) != 'object')
+		die('strategies.json: strategy #' + n + ' is not an object');
+	if (type(e.id) != 'string' || length(e.id) == 0)
+		die('strategies.json: strategy #' + n + ' has no id');
+	if (seen[e.id] != null)
+		die('strategies.json: duplicate strategy id "' + e.id + '"');
+	seen[e.id] = true;
+	for (let f in [ 'label', 'title', 'family', 'summary' ]) {
+		let v = e[f];
+		if (type(v) != 'string' || length(v) == 0)
+			die('strategies.json: strategy "' + e.id + '": "' + f + '" must be a non-empty string');
+	}
+	let proto = presets_proto_tokens(e.proto);
+	if (proto == null)
+		die('strategies.json: strategy "' + e.id + '": proto must be a non-empty space-separated list of tcp/quic tokens');
+	if (index(PRESET_RISK, e.risk) < 0)
+		die('strategies.json: strategy "' + e.id + '": risk must be one of low/medium/high');
+	if (type(e.use_when) != 'array')
+		die('strategies.json: strategy "' + e.id + '": use_when must be an array of symptom ids');
+	for (let i = 0; i < length(e.use_when); i++)
+		if (syms[e.use_when[i]] == null)
+			die('strategies.json: strategy "' + e.id + '": use_when references unknown symptom "' + e.use_when[i] + '"');
+	if (e.words == null) {
+		// informational entry: description only, the expert brings the
+		// words in Advanced - nothing further to lint
+		return;
+	}
+	if (type(e.words) != 'array')
+		die('strategies.json: strategy "' + e.id + '": words must be an array or null (informational entry)');
+	if (length(e.words) == 0)
+		die('strategies.json: strategy "' + e.id + '": empty words - use null for an informational entry');
+	if (type(e.source) != 'string' || length(e.source) == 0)
+		die('strategies.json: strategy "' + e.id + '": "source" must name where the words come from');
+	// engine grammar (the #84/#126 rules a catalog entry must obey too)
+	let has_tcp = false;
+	let has_udp = false;
+	for (let i = 0; i < length(e.words); i++) {
+		let w = e.words[i];
+		if (type(w) != 'string' || length(w) == 0)
+			die('strategies.json: strategy "' + e.id + '": word #' + (i + 1) + ' is not a non-empty string');
+		if (match(w, /[ \t\n]/) != null)
+			die('strategies.json: strategy "' + e.id + '": word "' + w + '" is not a single argv word');
+		if (substr(w, 0, 2) != '--')
+			die('strategies.json: strategy "' + e.id + '": word "' + w + '" is not an engine flag (must start with --)');
+		if (substr(w, 0, 13) == '--filter-tcp=')
+			has_tcp = true;
+		else if (substr(w, 0, 13) == '--filter-udp=')
+			has_udp = true;
+	}
+	// proto must MATCH the filter words, both directions - a catalog entry
+	// advertising tcp without a --filter-tcp= word would render a block
+	// that never sees packets
+	let want_tcp = (index(proto, 'tcp') >= 0);
+	let want_quic = (index(proto, 'quic') >= 0);
+	if (has_tcp != want_tcp)
+		die('strategies.json: strategy "' + e.id + '": proto "' + e.proto + '" does not match the --filter-tcp= words');
+	if (has_udp != want_quic)
+		die('strategies.json: strategy "' + e.id + '": proto "' + e.proto + '" does not match the --filter-udp= words');
+	// the --new block grammar: a --lua-desync= word needs --payload= before
+	// it IN ITS BLOCK (#126), and no block may be empty (#84: a leading
+	// empty block would render a filterless match-everything profile)
+	if (e.words[0] == '--new')
+		die('strategies.json: strategy "' + e.id + '": the first word is --new (an empty match-everything block)');
+	if (e.words[length(e.words) - 1] == '--new')
+		die('strategies.json: strategy "' + e.id + '": trailing --new (an empty block)');
+	let fed = false;
+	let prev_new = false;
+	for (let i = 0; i < length(e.words); i++) {
+		let w = e.words[i];
+		if (w == '--new') {
+			if (prev_new)
+				die('strategies.json: strategy "' + e.id + '": consecutive --new words (an empty block)');
+			prev_new = true;
+			fed = false;
+			continue;
+		}
+		prev_new = false;
+		if (substr(w, 0, 10) == '--payload=')
+			fed = true;
+		else if (!fed && substr(w, 0, 13) == '--lua-desync=')
+			die('strategies.json: strategy "' + e.id + '": "' + w + '" has no --payload= before it in its block');
+	}
+}
+
+function presets_load() {
+	// the catalog document, linted; dies loudly on anything broken
+	let raw = readfile(STRATEGIES);
+	if (raw == null)
+		die('strategies.json is missing at ' + STRATEGIES + ' - reinstall the package');
+	let doc;
+	try {
+		doc = json(raw);
+	} catch (e) {
+		die('strategies.json: not valid JSON');
+	}
+	if (type(doc) != 'object')
+		die('strategies.json: root must be a JSON object');
+	if (type(doc.schema) != 'int' || doc.schema != 1)
+		die('strategies.json: unsupported schema version');
+	if (type(doc.symptoms) != 'array' || length(doc.symptoms) == 0)
+		die('strategies.json: "symptoms" must be a non-empty array');
+	let syms = {};
+	for (let i = 0; i < length(doc.symptoms); i++) {
+		let s = doc.symptoms[i];
+		let sid = (type(s) == 'object' && type(s.id) == 'string' && length(s.id) > 0) ? s.id : ('#' + (i + 1));
+		if (type(s) != 'object')
+			die('strategies.json: symptom ' + sid + ' is not an object');
+		if (type(s.id) != 'string' || length(s.id) == 0)
+			die('strategies.json: symptom #' + (i + 1) + ' has no id');
+		if (type(s.label) != 'string' || length(s.label) == 0)
+			die('strategies.json: symptom "' + s.id + '" has no label');
+		if (syms[s.id] != null)
+			die('strategies.json: duplicate symptom id "' + s.id + '"');
+		syms[s.id] = true;
+	}
+	if (type(doc.strategies) != 'array' || length(doc.strategies) == 0)
+		die('strategies.json: "strategies" must be a non-empty array');
+	let seen = {};
+	for (let i = 0; i < length(doc.strategies); i++)
+		presets_lint_entry(doc.strategies[i], i + 1, syms, seen);
+	return doc;
+}
+
+function cmd_presets() {
+	let want_json = false;
+	for (let i = 1; i < length(ARGV); i++)
+		if (ARGV[i] == '--json')
+			want_json = true;
+	let doc = presets_load();
+	if (want_json) {
+		printf('%J\n', doc);
+		return;
+	}
+	print('symptoms:\n');
+	for (let i = 0; i < length(doc.symptoms); i++)
+		print('  ' + doc.symptoms[i].id + ' - ' + doc.symptoms[i].label + '\n');
+	print('strategies:\n');
+	for (let i = 0; i < length(doc.strategies); i++) {
+		let e = doc.strategies[i];
+		print('  ' + e.id + ' (' + e.label + ')\n');
+		print('    ' + e.title + '\n');
+		print('    family: ' + e.family + ' | proto: ' + e.proto + ' | risk: ' + e.risk + '\n');
+		let uw = '';
+		for (let j = 0; j < length(e.use_when); j++) {
+			if (j > 0)
+				uw += ', ';
+			uw += e.use_when[j];
+		}
+		print('    use when: ' + ((length(uw) > 0) ? uw : '(n/a - informational entry)') + '\n');
+		print('    ' + e.summary + '\n');
+		if (type(e.words) == 'array') {
+			for (let j = 0; j < length(e.words); j++)
+				print('    ' + e.words[j] + '\n');
+		} else {
+			print('    (informational - no words shipped; bring your own in Advanced)\n');
+		}
+	}
+}
+
 function cmd_events() {
 	let want_json = false;
 	let filter = 'engine';
@@ -3080,11 +3287,15 @@ case 'events':
 	cmd_events();
 	break;
 
+case 'presets':
+	cmd_presets();
+	break;
+
 case 'status':
 	cmd_status();
 	break;
 
 default:
-	warn('usage: wanguard-antidpi [version|engine-version|engine-cmdline|nft-render|nft-apply|nft-flush|mark-install|mark-ensure|mark-remove|mark-status|tunnel-update|tunnel-status|cron-install|cron-remove|whitelist-refresh|whitelist-reload|whitelist-status|apply [--check]|status [--json]|events [--filter=F] [--tail=N]]\n');
+	warn('usage: wanguard-antidpi [version|engine-version|engine-cmdline|nft-render|nft-apply|nft-flush|mark-install|mark-ensure|mark-remove|mark-status|tunnel-update|tunnel-status|cron-install|cron-remove|whitelist-refresh|whitelist-reload|whitelist-status|apply [--check]|status [--json]|presets [--json]|events [--filter=F] [--tail=N]]\n');
 	exit(2);
 }

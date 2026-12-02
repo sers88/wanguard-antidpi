@@ -75,6 +75,9 @@ inst "$UP/zapret-antidpi.lua.gz" "$W/usr/share/wanguard-antidpi/lua/zapret-antid
 # CLI is retired: docs/ARCHITECTURE.md language policy)
 inst "$ROOT/router/wanguard-antidpi.uc" "$W/usr/bin/wanguard-antidpi" 755
 inst "$ROOT/router/wanguard-antidpi.nft" "$W/usr/share/wanguard-antidpi/wanguard-antidpi.nft" 644
+# strategy library (#127): package data under /usr/share - updates with the
+# package, never user state; the CLI `presets` command lints + serves it
+inst "$ROOT/router/strategies.json" "$W/usr/share/wanguard-antidpi/strategies.json" 644
 inst "$ROOT/router/init.d/wanguard-antidpi" "$W/etc/init.d/wanguard-antidpi" 755
 # UCI config template shipped as the live conffile: apk protects /etc, so a
 # user-modified config survives upgrades (new default arrives as
