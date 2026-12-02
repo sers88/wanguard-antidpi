@@ -151,7 +151,7 @@ The feed ships `luci-app-wanguard-antidpi`, a single page under
 | Tab | What it manages |
 |---|---|
 | Overview | the live strategy (profile blocks derived from the rendered engine argv), tunnel-protection status, validation checks, the pending-changes bar |
-| Profiles | named strategy profiles (desync words, one engine `--new` block each), order/color metadata, generic presets |
+| Profiles | named strategy profiles (desync words, one engine `--new` block each), order/color metadata, the strategy library presets (`presets`) |
 | Policies | ordered match -> action rules: a domain list + protocols route to a strategy profile, pass unmodified, or nothing (first match wins) |
 | Domain lists | the SNI lists policies match on, and the desync mode (blanket / whitelist) |
 | Sources | the forward-source scope (issue #102): LAN CIDR groups opt their forward traffic into the queue, read-only auto group marks, live per-source counters |
@@ -185,15 +185,23 @@ section 7.
 
 ![Profiles tab - generic preset applied to a new profile](docs/screenshots/profiles-drawer.png)
 
-The Profiles drawer ships two **generic presets** - starting points, not
-tuned strategies (see the provider-specificity note in Tuning): **TLS
-over TCP** (`--filter-tcp=443 --payload=tls_client_hello
---lua-desync=multisplit:pos=midsld`) and **QUIC over UDP**
-(`--filter-udp=443 --payload=quic_initial --lua-desync=fake:repeats=2`).
-Both follow the mandatory-word rules from Tuning, start the pinned engine
-byte-exactly in `tests/test-profiles.sh`, and are pinned in
-`tests/test-luci.sh` so the presets, the README and the tests stay in
-sync. Applying a preset onto a profile that already has words is a
+The Profiles drawer ships the **strategy library** - starting points, not
+tuned strategies (see the provider-specificity note in Tuning). Since #127
+the library is package data (`strategies.json`), served by
+`wanguard-antidpi presets [--json]` and linted on every call: six
+engine-proven entries with words - **TLS over TCP** (`--filter-tcp=443
+--payload=tls_client_hello --lua-desync=multisplit:pos=midsld`) and
+**QUIC over UDP** (`--filter-udp=443 --payload=quic_initial
+--lua-desync=fake:repeats=2`) plus TLS disorder, split+seqovl,
+urgent-pointer OOB and QUIC drop - and informational entries for the
+fake-carrying families whose usable forms need expert-provided fooling
+parameters (no provider-specific tuning ships in the package). Run
+`wanguard-antidpi presets` for the catalog with plain-language
+summaries, symptoms and risk notes. The words are engine-proven as a set
+(`tests/test-profiles.sh` starts the engine on one block per catalog
+word entry) and stay in sync across the catalog, the drawer presets and
+this README by tests (`tests/test-luci.sh`, the view-test suite).
+Applying a preset onto a profile that already has words is a
 two-step confirmation - no silent overwrite. Policies can exempt
 incompatible origins from desync entirely (a `pass unmodified` policy
 outranks the catch-all strategy):

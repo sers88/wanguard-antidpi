@@ -1,0 +1,144 @@
+{
+	"schema": 1,
+	"symptoms": [
+		{ "id": "site-opens-nothing", "label": "A site or app does not open at all" },
+		{ "id": "opens-then-stalls", "label": "It opens, then stalls or drops" },
+		{ "id": "quic-app", "label": "An app or video fails (QUIC/UDP)" },
+		{ "id": "broke-after-antidpi", "label": "It broke after anti-DPI was switched on" },
+		{ "id": "calls-voice", "label": "Calls or voice (UDP outside 443)" }
+	],
+	"strategies": [
+		{
+			"id": "tls-split",
+			"label": "TLS over TCP (generic)",
+			"title": "Split the TLS hello",
+			"family": "split",
+			"proto": "tcp",
+			"risk": "low",
+			"use_when": ["site-opens-nothing"],
+			"summary": "Cuts the TLS ClientHello into several TCP segments, sent in order.",
+			"source": "README tuning example",
+			"words": ["--filter-tcp=443", "--payload=tls_client_hello", "--lua-desync=multisplit:pos=midsld"]
+		},
+		{
+			"id": "quic-fake",
+			"label": "QUIC over UDP (generic)",
+			"title": "Flood fakes next to the QUIC initial",
+			"family": "fake",
+			"proto": "quic",
+			"risk": "low",
+			"use_when": ["quic-app"],
+			"summary": "Sends bogus QUIC initial packets next to the real one; the DPI sees several candidates, the server drops the fakes.",
+			"source": "README tuning example",
+			"words": ["--filter-udp=443", "--payload=quic_initial", "--lua-desync=fake:repeats=2"]
+		},
+		{
+			"id": "tls-disorder",
+			"label": "TLS hello, sent out of order",
+			"title": "Split the TLS hello and reorder the segments",
+			"family": "disorder",
+			"proto": "tcp",
+			"risk": "low",
+			"use_when": ["site-opens-nothing", "opens-then-stalls"],
+			"summary": "Cuts the TLS ClientHello into segments and sends them out of order; a reassembling inspector sees garbage until the server reorders them.",
+			"source": "upstream config.default",
+			"words": ["--filter-tcp=443", "--payload=tls_client_hello", "--lua-desync=multidisorder:pos=1,midsld"]
+		},
+		{
+			"id": "tls-split-seqovl",
+			"label": "TLS hello, split with a sequence overlap",
+			"title": "Split the TLS hello with overlapping sequence numbers",
+			"family": "split + seqovl",
+			"proto": "tcp",
+			"risk": "medium",
+			"use_when": ["site-opens-nothing"],
+			"summary": "Like the plain split, but the first segment's data overlaps the next one's sequence window; some inspectors keep the overlap copy, the server keeps one.",
+			"source": "blockcheck2 standard (23-seqovl)",
+			"words": ["--filter-tcp=443", "--payload=tls_client_hello", "--lua-desync=multisplit:pos=10:seqovl=1"]
+		},
+		{
+			"id": "tls-oob",
+			"label": "TLS hello, urgent-pointer mark",
+			"title": "Split the TLS hello with an urgent-pointer out-of-band byte",
+			"family": "oob",
+			"proto": "tcp",
+			"risk": "high",
+			"use_when": ["site-opens-nothing"],
+			"summary": "Marks the split point as TCP urgent data (out-of-band); stacks treat urgent pointers differently, so some paths break - measure before relying on it.",
+			"source": "blockcheck2 standard (17-oob)",
+			"words": ["--filter-tcp=443", "--payload=tls_client_hello", "--in-range=-s1", "--lua-desync=oob:urp=b"]
+		},
+		{
+			"id": "quic-drop",
+			"label": "QUIC blocked, apps fall back to TCP",
+			"title": "Drop the QUIC initial so apps use TCP TLS",
+			"family": "drop",
+			"proto": "quic",
+			"risk": "medium",
+			"use_when": ["quic-app"],
+			"summary": "Drops the QUIC initial packet; the app's first connection stalls once, then it falls back to TCP TLS which the TCP strategies handle.",
+			"source": "upstream zapret-antidpi.lua (drop)",
+			"words": ["--filter-udp=443", "--payload=quic_initial", "--lua-desync=drop"]
+		},
+		{
+			"id": "fake",
+			"label": "Fake packets (TCP family)",
+			"title": "Send decoy packets next to the real ones",
+			"family": "fake",
+			"proto": "tcp",
+			"risk": "medium",
+			"use_when": [],
+			"summary": "The fake family sends bogus copies of the hello so an inspector sees several candidates. The server must drop the fakes - the shipped bare function has no fooling, bring your own words (tcp_ts / ip_ttl / blob) in Advanced.",
+			"source": "upstream lua function reference",
+			"words": null
+		},
+		{
+			"id": "fakedsplit",
+			"label": "Fake inside a split",
+			"title": "Split the hello and carry a fake in the cut",
+			"family": "fake + split",
+			"proto": "tcp",
+			"risk": "medium",
+			"use_when": [],
+			"summary": "Split variant that puts a fake segment into the cut, so the inspector reassembles a decoy. Needs fooling parameters to be usable; bring your own words in Advanced.",
+			"source": "upstream lua function reference",
+			"words": null
+		},
+		{
+			"id": "fakeddisorder",
+			"label": "Fake inside a disorder",
+			"title": "Reorder the hello and carry a fake in the cut",
+			"family": "fake + disorder",
+			"proto": "tcp",
+			"risk": "medium",
+			"use_when": [],
+			"summary": "Disorder variant that puts a fake segment into the cut. Needs fooling parameters to be usable; bring your own words in Advanced.",
+			"source": "upstream lua function reference",
+			"words": null
+		},
+		{
+			"id": "hostfakesplit",
+			"label": "Fake inside the hostname span",
+			"title": "Fake around the SNI hostname bytes",
+			"family": "fake + host split",
+			"proto": "tcp",
+			"risk": "medium",
+			"use_when": [],
+			"summary": "Split positioned on the hostname inside the hello, with a fake carried in the cut. Needs fooling parameters; bring your own words in Advanced.",
+			"source": "upstream lua function reference",
+			"words": null
+		},
+		{
+			"id": "hostfakedisorder",
+			"label": "Disorder fake inside the hostname span",
+			"title": "Reorder around the SNI hostname bytes with a fake",
+			"family": "fake + host disorder",
+			"proto": "tcp",
+			"risk": "medium",
+			"use_when": [],
+			"summary": "Disorder positioned on the hostname inside the hello, with a fake carried in the cut. Needs fooling parameters; bring your own words in Advanced.",
+			"source": "upstream lua function reference",
+			"words": null
+		}
+	]
+}

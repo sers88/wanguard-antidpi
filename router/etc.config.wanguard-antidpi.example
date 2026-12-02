@@ -127,6 +127,35 @@ config whitelist 'whitelist'
 #	list domains 'example.org'
 #	list domains 'example.net'
 
+# ---- strategy profiles (issue #84) ----
+# Ordered nfqws2 profile blocks: every enabled section renders its words as
+# ONE `--new` block in file order (first match wins). While ANY profile
+# section exists, the legacy engine.nfqws2_opt list is IGNORED (warned on
+# every render). Start from the shipped library:
+#   wanguard-antidpi presets
+# (the same catalog the Profiles drawer offers; `list strategy_words` is
+# ONE argv word per item - the words below are the `tls-split` entry).
+#
+# Two free-form metadata options (#127) - stored verbatim, IGNORED by the
+# render, shown by the UI:
+#   note   - your remark about this profile (<= 200 characters is what the
+#            UI editor enforces);
+#   preset - id of the strategies.json entry the words came from
+#            (`wanguard-antidpi presets --json` lists the ids); the UI
+#            derives "modified" by comparing the actual words with the
+#            entry's, so the option is a bookmark, not a contract.
+#
+#config profile 'prof_main'
+#	option name 'Main strategy'
+#	option proto 'tcp'
+#	option enabled '1'
+#	list strategy_words '--filter-tcp=443'
+#	list strategy_words '--payload=tls_client_hello'
+#	list strategy_words '--lua-desync=multisplit:pos=midsld'
+#	option color '#4a90d9'
+#	option note ''
+#	option preset 'tls-split'
+
 # ---- policies (issue #86) ----
 # Ordered match -> action rules rendered as FIRST nfqws2 profile blocks,
 # before the global strategy catch-all (first match wins). Each policy

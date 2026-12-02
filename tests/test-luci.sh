@@ -192,6 +192,7 @@ echo "LIVE-MENU-OK"
 echo "== [8] page scaffold + all seven tabs (issues #80-#88, #103)"
 VIEW=/www/luci-static/resources/view/wanguard/antidpi.js
 CORE=/www/luci-static/resources/wanguard-antidpi/core.js
+CLI=/usr/bin/wanguard-antidpi
 [ -f "$VIEW" ] || fail "view missing: $VIEW"
 [ -f "$CORE" ] || fail "core module missing: $CORE"
 [ ! -f /www/luci-static/resources/view/wanguard/antidpi-placeholder.js ] \
@@ -310,6 +311,46 @@ grep -qF -- "--lua-desync=multisplit:pos=midsld" "$CORE" \
 	|| fail "the TLS preset words drifted from the engine-tested set (test-profiles [10])"
 grep -qF -- "--lua-desync=fake:repeats=2" "$CORE" \
 	|| fail "the QUIC preset words drifted from the engine-tested set (test-profiles [10])"
+# the #127 strategy library: the catalog file + `presets --json` are the
+# canonical preset source now (test-profiles [10] engine-proves EVERY word
+# entry generated straight from it). The two core.js greps above stay: the
+# drawer still ships its tier-0 copy of the two generic presets, and the
+# catalog output below is the byte-exact bridge between them
+[ -f /usr/share/wanguard-antidpi/strategies.json ] \
+	|| fail "the package must ship strategies.json (the #127 catalog)"
+LJSON=/tmp/luci-presets.json
+"$CLI" presets --json > "$LJSON" \
+	|| fail "presets --json exited nonzero on the shipped catalog"
+grep -qF -- "--lua-desync=multisplit:pos=midsld" "$LJSON" \
+	|| fail "the catalog lost the TLS preset words (presets --json)"
+grep -qF -- "--lua-desync=fake:repeats=2" "$LJSON" \
+	|| fail "the catalog lost the QUIC preset words (presets --json)"
+grep -qF '"tls-split"' "$LJSON" || fail "the catalog lost the tls-split id"
+grep -qF '"quic-fake"' "$LJSON" || fail "the catalog lost the quic-fake id"
+grep -qF '"hostfakedisorder"' "$LJSON" \
+	|| fail "the catalog lost the informational entries"
+# a broken catalog must fail loudly naming the violation (issue criterion)
+cp /usr/share/wanguard-antidpi/strategies.json /tmp/luci-strategies.bak
+cat > /usr/share/wanguard-antidpi/strategies.json <<'EOF'
+{
+	"schema": 1,
+	"symptoms": [ { "id": "s1", "label": "S one" } ],
+	"strategies": [
+		{ "id": "dup-entry", "label": "a", "title": "t", "family": "f", "proto": "tcp", "risk": "low", "use_when": [], "summary": "s", "words": null },
+		{ "id": "dup-entry", "label": "b", "title": "t", "family": "f", "proto": "tcp", "risk": "low", "use_when": [], "summary": "s", "words": null }
+	]
+}
+EOF
+if "$CLI" presets >/tmp/luci-presets.out 2>&1; then
+	fail "presets must exit 1 on a duplicate catalog id"
+fi
+grep -qF 'duplicate strategy id' /tmp/luci-presets.out \
+	|| fail "presets must name the lint violation (got: $(tail -1 /tmp/luci-presets.out))"
+grep -qF '"dup-entry"' /tmp/luci-presets.out \
+	|| fail "presets must name the offending entry (got: $(tail -1 /tmp/luci-presets.out))"
+cp /tmp/luci-strategies.bak /usr/share/wanguard-antidpi/strategies.json
+"$CLI" presets >/dev/null \
+	|| fail "presets must go green again on the restored catalog"
 grep -qF "Open profiles" "$CORE" \
 	|| fail "the Overview strategy card lost the Open profiles affordance (#85)"
 # the #87 policies page: table (priority/match/strategy/state/menu), the

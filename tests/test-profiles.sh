@@ -28,9 +28,13 @@
 #   [7]  empty-word enabled profile -> skipped with a warn
 #   [8]  whitelist + 2/3 profiles -> --hostlist count = profile block count
 #   [9]  status --json: profile_sections (id/name/proto/enabled/words)
-#   [10] live (NFQUEUE): engine starts on a 2-preset argv (the TLS and QUIC
-#        GENERIC PRESETS byte-exactly - both shipped presets engine-valid),
-#        fetch flows, running_argv carries the profile separators
+#   [9b] profile.note / profile.preset (#127) stored verbatim, argv
+#        byte-identical (render-ignored metadata)
+#   [10] live (NFQUEUE): engine starts on the FULL library argv generated
+#        from `presets --json` (#127) - one --new block per catalog word
+#        entry, the two tier-0 presets byte-exactly inside, fetch flows,
+#        running_argv carries every separator; informational entries
+#        (words: null) contribute no blocks
 set -eu
 
 CLI=/usr/bin/wanguard-antidpi
@@ -263,8 +267,70 @@ grab
 [ "$(jp 's.engine.profiles')" = "1" ] || fail "rendered profile count must count enabled-with-words only"
 echo "STATUS-SECTIONS-OK (id/name/proto/enabled/words in the status document)"
 
-# ---- [10] live engine on a 2-preset argv ----
-echo "== [10] live engine (multi-preset health check)"
+# ---- [9b] profile note/preset metadata is stored but render-ignored ----
+echo "== [9b] note/preset metadata is render-ignored (#127)"
+A=$("$CLI" engine-cmdline 2>/dev/null)
+uci set "$CONF.prof_a.note=my remark about this profile"
+uci set "$CONF.prof_a.preset=tls-split"
+uci commit "$CONF"
+B=$("$CLI" engine-cmdline 2>/dev/null)
+[ "$A" = "$B" ] || fail "profile.note/preset must be render-ignored (the argv changed)"
+echo "PROFILE-METADATA-OK (note/preset stored verbatim, argv byte-identical)"
+
+# ---- [10] live engine on the FULL library argv ----
+echo "== [10] live engine (every catalog entry with words, one block each)"
+# the #127 strategy library: the catalog file + the presets CLI are the
+# single source now - the generation below consumes `presets --json` and
+# feeds EVERY shipped word entry to the engine, so a new catalog entry is
+# engine-proven by construction (no more hand-copied preset words here)
+"$CLI" presets >/dev/null || fail "presets (human output) exited nonzero"
+"$CLI" presets --json > /tmp/presets.json || fail "presets --json exited nonzero"
+# the shipped catalog scope: 6 entries with words + 5 informational (the
+# two tier-0 presets stay byte-exact). Changing either number is a
+# deliberate catalog change and must revisit this proof
+NWORDS=$(ucode -e "import { open } from 'fs'; let d = json(open('/tmp/presets.json').read('all'));
+	let n = 0;
+	for (let i = 0; i < length(d.strategies); i++)
+		if (type(d.strategies[i].words) == 'array') n++;
+	printf('%d\n', n);")
+NINFO=$(ucode -e "import { open } from 'fs'; let d = json(open('/tmp/presets.json').read('all'));
+	let n = 0;
+	for (let i = 0; i < length(d.strategies); i++)
+		if (d.strategies[i].words == null) n++;
+	printf('%d\n', n);")
+grep -qF -- '--lua-desync=multisplit:pos=midsld' /tmp/presets.json \
+	|| fail "the TLS preset words drifted from the engine-tested set"
+grep -qF -- '--lua-desync=fake:repeats=2' /tmp/presets.json \
+	|| fail "the QUIC preset words drifted from the engine-tested set"
+# generate one enabled profile per word entry (fresh sections - add_list on
+# a fresh list option is safe; the busybox demote gotcha only bites over an
+# existing scalar)
+ucode -e "import { open } from 'fs'; let d = json(open('/tmp/presets.json').read('all'));
+	let n = 0;
+	for (let i = 0; i < length(d.strategies); i++) {
+		let e = d.strategies[i];
+		if (type(e.words) != 'array') continue;
+		n++;
+		let p = '/etc/config/wanguard-antidpi.prof_lib' + n;
+		print('uci set ' + p + '=profile\n');
+		print('uci set ' + p + '.name=' + e.id + '\n');
+		print('uci set ' + p + '.enabled=1\n');
+		print('uci set ' + p + '.proto=' + e.proto + '\n');
+		print('uci set ' + p + '.preset=' + e.id + '\n');
+		for (let j = 0; j < length(e.words); j++)
+			print('uci add_list ' + p + '.strategy_words=' + e.words[j] + '\n');
+	}" > /tmp/gen-presets.sh
+[ -s /tmp/gen-presets.sh ] || fail "presets --json produced no word entries"
+uci delete "$CONF.prof_a"
+uci delete "$CONF.prof_b"
+sh /tmp/gen-presets.sh
+uci commit "$CONF"
+TOTAL_WORDS=$(ucode -e "import { open } from 'fs'; let d = json(open('/tmp/presets.json').read('all'));
+	let t = 0;
+	for (let i = 0; i < length(d.strategies); i++)
+		if (type(d.strategies[i].words) == 'array') t += length(d.strategies[i].words);
+	printf('%d\n', t);")
+EXPECTED_ARGV=$((1 + 5 + TOTAL_WORDS + NWORDS - 1))
 LIVE=1
 nft add table inet devprobe84 2>/dev/null || LIVE=0
 if [ "$LIVE" = 1 ]; then
@@ -301,50 +367,32 @@ while [ $i -lt 30 ]; do
 	sleep 1
 done
 netstat -lnt 2>/dev/null | grep -q ":$MPORT " || fail "mihomo mixed-port did not come up (log: $(tail -2 /tmp/profiles-mihomo.log))"
-# profile A: the TLS preset byte-exactly (real TCP desync functions);
-# profile B: the QUIC preset (set below) - the engine must accept the whole
-# multi-preset argv and keep serving, which proves every shipped preset is
-# engine-valid.
-# (busybox uci set on a list option DEMOTES it to a scalar - delete first,
-# then add_list per word; AGENTS #82 gotcha.)
-uci delete "$CONF.prof_a.strategy_words" 2>/dev/null || :
-uci add_list "$CONF.prof_a.strategy_words=--filter-tcp=443"
-uci add_list "$CONF.prof_a.strategy_words=--payload=tls_client_hello"
-uci add_list "$CONF.prof_a.strategy_words=--lua-desync=multisplit:pos=midsld"
-uci set "$CONF.prof_b.enabled=1"
-uci delete "$CONF.prof_b.strategy_words" 2>/dev/null || :
-# profile B = the QUIC preset byte-exactly (the UI ships the same words in
-# PROFILE_PRESETS; test-luci [8] pins them in core.js - the preset words are
-# engine-valid by construction)
-uci add_list "$CONF.prof_b.strategy_words=--filter-udp=443"
-uci add_list "$CONF.prof_b.strategy_words=--payload=quic_initial"
-uci add_list "$CONF.prof_b.strategy_words=--lua-desync=fake:repeats=2"
-uci commit "$CONF"
-# both profiles now carry the GENERIC PRESETS word-for-word (TLS split /
-# QUIC fake) - starting the engine here proves every shipped preset is
-# engine-valid
+# prof_lib1..prof_lib<N> now carry EVERY catalog word entry, one --new block
+# each (generated above from `presets --json`) - starting the engine here
+# proves every shipped entry engine-valid, including the two tier-0 presets
+# byte-exactly
 set -- $("$CLI" engine-cmdline)
 prog=$1
 shift
 "$prog" "$@" >/tmp/profiles-engine.log 2>&1 &
 ENG_PID=$!
 sleep 3
-kill -0 "$ENG_PID" 2>/dev/null || fail "engine died on the 2-preset argv (log: $(tail -3 /tmp/profiles-engine.log))"
+kill -0 "$ENG_PID" 2>/dev/null || fail "engine died on the library argv (log: $(tail -3 /tmp/profiles-engine.log))"
 code=""
 for r in 1 2 3; do
 	code=$(curl -s -m 20 -x "http://127.0.0.1:$MPORT" -o /dev/null -w '%{http_code}' "$PROBE" || true)
 	[ "$code" = "200" ] && break
 	sleep 2
 done
-[ "$code" = "200" ] || fail "traffic did not flow through the 2-preset engine (code=$code)"
+[ "$code" = "200" ] || fail "traffic did not flow through the library engine (code=$code)"
 grab
-[ "$(jp 's.engine.profiles')" = "2" ] || fail "status must count 2 rendered profiles"
-[ "$(jp 'length(s.engine.running_argv)')" = "13" ] || fail "expected 13 running-argv entries (binary + 5 base + 3 A + --new + 3 B), got $(jp 'length(s.engine.running_argv)')"
+[ "$(jp 's.engine.profiles')" = "$NWORDS" ] || fail "status must count $NWORDS rendered profiles"
+[ "$(jp 'length(s.engine.running_argv)')" = "$EXPECTED_ARGV" ] || fail "expected $EXPECTED_ARGV running-argv entries (binary + 5 base + $TOTAL_WORDS catalog words + $((NWORDS - 1)) --new), got $(jp 'length(s.engine.running_argv)')"
 ucode -e "import { open } from 'fs'; let a = json(open('$JS').read('all')).engine.running_argv;
 	let n = 0; for (let i = 0; i < length(a); i++) if (a[i] == '--new') n++;
-	if (n != 1) { warn('expected exactly one --new in the running argv, got ' + n + '\n'); exit(1); }" \
-	|| fail "the running argv must carry the profile separator"
-echo "ENGINE-MULTI-PRESET-OK (both generic presets engine-valid: started, fetch 200, running argv carries both blocks)"
+	if (n != $((NWORDS - 1))) { warn('expected $((NWORDS - 1)) --new separators in the running argv, got ' + n + '\n'); exit(1); }" \
+	|| fail "the running argv must carry one separator per catalog block"
+echo "ENGINE-LIBRARY-OK (all $NWORDS catalog word entries engine-valid: started, fetch 200, $((NWORDS - 1)) blocks after the base; $NINFO informational entries contributed none)"
 
 # ---- cleanup ----
 kill "$ENG_PID" 2>/dev/null

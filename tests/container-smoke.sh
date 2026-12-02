@@ -67,6 +67,10 @@ apk list --installed 2>/dev/null | grep -q "^wanguard-antidpi-$VER " \
 [ "$(cat "$PKGDIR/version")" = "$VER" ] || fail "stamp does not equal $VER"
 "$CLI" | grep -q "$VER" || fail "CLI does not report $VER"
 
+# ---- strategy library catalog (#127): ships, lints, serves ----
+[ -f "$PKGDIR/strategies.json" ] || fail "strategy catalog missing (#127)"
+"$CLI" presets >/dev/null || fail "presets exited nonzero on the shipped catalog"
+
 # ---- engine payload (issue #57) ----
 [ -x /usr/bin/nfqws2 ] || fail "nfqws2 binary missing"
 PIN=$(grep -m1 '^ZAPRET2_VERSION_DEFAULT=' /scripts/fetch-upstream.sh | cut -d= -f2)
