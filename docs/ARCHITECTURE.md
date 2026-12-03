@@ -51,7 +51,7 @@ options live in this section, issue #62):
 | mihomo | proxy core; with `routing-mark 0x10000000` its own DIRECT egress is the add-on's scope (the CLI installs the mark idempotently, #60) |
 | nftables (`table inet wanguard_antidpi`) | own table: output `predefrag` @ -401 (engine mark `notrack`, #68) + postrouting @ 101, `meta mark 0x10000000 queue flags bypass to <qnum>`; never touches wanguard / fw4 tables (final rule set: #61, notrack: #68) |
 | nfqws2 (zapret2) | desync engine, single instance, `--qnum=<qnum>`, gzipped lua strategies loaded via `--lua-init=@`; graceful no-op when the strategy is empty |
-| wanguard-antidpi (CLI) | single control surface: version, engine-version, engine-cmdline, nft-render/apply/flush, mark-install/ensure/remove/status, tunnel-update/status, cron-install/remove, whitelist-refresh/reload, presets (the #127 strategy library catalog), profile/domainlist/policy rendering, status/events/apply (the LuCI page's surfaces); DRYRUN-aware |
+| wanguard-antidpi (CLI) | single control surface: version, engine-version, engine-cmdline, nft-render/apply/flush, mark-install/ensure/remove/status, tunnel-update/status, cron-install/remove, whitelist-refresh/reload, presets (the #127 strategy library catalog), profile/domainlist/policy rendering, explain (the #129 coverage precheck), probe start/report/cancel (the #129 effectiveness probe job), status/events/apply (the LuCI page's surfaces); DRYRUN-aware |
 | LuCI page (#75-#88) | `luci-app-wanguard-antidpi`: one view (six sub-tabs) over the CLI surfaces and staged UCI; menu.d + rpcd ACL + /www resources (section 7) |
 | resolver updater (#62) | `tunnel-update`: nslookup per `tunnel_hosts` entry, maintains `tunnel.proxy_resolved` in UCI with per-IP expiry (state file), re-applies the table only when the set changed and the table lives |
 | procd init | ensure the mihomo mark (non-fatal) -> refresh the tunnel set (non-fatal) -> apply table -> ensure cron line -> engine instance (respawn 3600 5 0, stdout/stderr to syslog); stop = kill -> drop cron line -> flush table |
@@ -532,10 +532,12 @@ buttons: `apply --check --json` (validation card), `apply --json`
 - the status document has stable keys - service, engine (pid, version,
   profiles, hostlists, policies, `profile_sections`, `policy_sections`),
   nft (table_present + counters), tunnel, whitelist, mihomo, pending
-  (count + sections), events, degraded. Every unavailable surface
-  degrades explicitly (null data + a `degraded` map entry) instead of
-  failing, and the page renders its unavailable states from the same
-  keys;
+  (count + sections), events, probe (issue #129: state, verdicts,
+  tested_at, `strategy_current` - the additive key the old LuCI ignores
+  and the new page renders as the "Strategy effectiveness" line),
+  degraded. Every unavailable surface degrades explicitly (null data + a
+  `degraded` map entry) instead of failing, and the page renders its
+  unavailable states from the same keys;
 - an exec failure or a non-status document = the page's
   "unavailable - update the package" state with muted chips; recovery
   happens in the poll loop without a reload;
