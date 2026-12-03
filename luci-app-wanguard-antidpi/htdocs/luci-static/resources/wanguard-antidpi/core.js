@@ -114,6 +114,14 @@ var state = {
 		                       { status: 'loading'|'ok'|'unavailable', doc, error } */
 		libFilter: { proto: 'all', symptom: 'all' }, /* library card filters
 		                       (a preference - kept across drawer opens) */
+		xfer: {           /* library export / import (#132): the export
+		                       checkboxes, the last import summary and error */
+			exportLists: false,
+			exportPolicies: false,
+			note: null,   /* last import summary {profiles, lists, policies,
+			                   warnings: []} - informational until applied */
+			error: null   /* the last import/parse error string */
+		},
 		advancedOpen: false /* the drawer's "Advanced: strategy words" collapse */
 	},
 	policies: {         /* Policies tab (#87): table + drawer staged editor */
@@ -4115,8 +4123,387 @@ function profilesDiscardEdits() {
 	state.profiles.draft = null;
 	state.profiles.errors = {};
 	state.profiles.inputs = {};
+	state.profiles.xfer.note = null;
+	state.profiles.xfer.error = null;
 	uci.unload('wanguard-antidpi');
 	renderProfiles();
+}
+
+/* ---------- library export / import (#132) ---------- */
+
+/* The user's own profile library (#132): export the staged-first sections
+ * as a JSON document, import one back through the SAME staging pipeline
+ * (uci.add/set - never a direct write, no ACL extension, no new CLI).
+ * Privacy contract (#64): the document is generated in the browser and
+ * downloaded straight to the user - nothing is published anywhere; source
+ * groups (device addresses) never leave the config, so a policy whose
+ * group is missing on the target stages WITHOUT the ref (with a warning),
+ * never broken. Round trip: export -> wipe -> import restores the words
+ * byte-exactly (the #132 acceptance criterion). */
+
+/* the pure export builder: everything the import needs, only known
+ * options, values as stored (staged-first view - uci.sections() already
+ * carries the client's staged edits) */
+function profilesExportDoc(includeLists, includePolicies) {
+	var doc = {
+		app: 'wanguard-antidpi',
+		schema: 1,
+		exported_at: new Date().toISOString(),
+		profiles: []
+	};
+	(uci.sections('wanguard-antidpi', 'profile') || []).forEach(function(s) {
+		doc.profiles.push({
+			sid: s['.name'],
+			name: (typeof s.name == 'string' && s.name.length) ? s.name : s['.name'],
+			words: (Array.isArray(s.strategy_words) ? s.strategy_words : []).slice(),
+			enabled: (s.enabled != null) ? (s.enabled == '1') : true,
+			proto: (typeof s.proto == 'string') ? s.proto : '',
+			color: (typeof s.color == 'string') ? s.color : '',
+			note: (typeof s.note == 'string') ? s.note : '',
+			preset: (typeof s.preset == 'string') ? s.preset : ''
+		});
+	});
+	if (includeLists) {
+		doc.lists = [];
+		(uci.sections('wanguard-antidpi', 'domainlist') || []).forEach(function(s) {
+			doc.lists.push({
+				sid: s['.name'],
+				name: (typeof s.name == 'string' && s.name.length) ? s.name : s['.name'],
+				domains: (Array.isArray(s.domains) ? s.domains : []).slice()
+			});
+		});
+	}
+	if (includePolicies) {
+		doc.policies = [];
+		(uci.sections('wanguard-antidpi', 'policy') || []).forEach(function(s) {
+			doc.policies.push({
+				sid: s['.name'],
+				name: (typeof s.name == 'string' && s.name.length) ? s.name : s['.name'],
+				priority: (typeof s.priority == 'string' && /^[0-9]+$/.test(s.priority))
+					? s.priority : '100',
+				domainlist: (typeof s.domainlist == 'string') ? s.domainlist : '',
+				proto: (typeof s.proto == 'string') ? s.proto : '',
+				action: (typeof s.action == 'string') ? s.action : '',
+				profile: (typeof s.profile == 'string') ? s.profile : '',
+				device_group: (typeof s.device_group == 'string') ? s.device_group : '',
+				enabled: (s.enabled != null) ? (s.enabled == '1') : true
+			});
+		});
+	}
+	return doc;
+}
+
+/* the download: the doc never leaves the browser beyond the user's own
+ * save dialog (the #64 honest caption lives on the card) */
+function profilesExportDownload() {
+	var xr = state.profiles.xfer;
+	xr.error = null;
+	var text = JSON.stringify(profilesExportDoc(xr.exportLists, xr.exportPolicies), null, '\t');
+	try {
+		var blob = new Blob([ text ], { type: 'application/json' });
+		var url = URL.createObjectURL(blob);
+		var a = document.createElement('a');
+		a.href = url;
+		a.download = 'wanguard-antidpi-library.json';
+		document.body.appendChild(a);
+		a.click();
+		document.body.removeChild(a);
+		URL.revokeObjectURL(url);
+	}
+	catch (e) {
+		xr.error = _('The download did not start (%s).').format((e && e.message) || 'error');
+	}
+	renderProfiles();
+}
+
+/* the pure import consumer: validates the document, stages EVERYTHING
+ * through the uci client (the same pipeline the Review & Apply button
+ * covers), never a direct write. Collision-safe sids (an existing section
+ * or one claimed by this import gets the _2/_3 suffix), every ref remaps
+ * through the map; an entry that cannot stage honestly (whitespace words,
+ * a starved lua desync, an unknown action, a dangling ref) is SKIPPED with
+ * a named warning - partial success beats a broken apply. */
+function profilesImportDoc(doc) {
+	var out = { profiles: 0, lists: 0, policies: 0, warnings: [], error: null };
+	var bad = function(msg) { out.error = msg; return out; };
+	if (!doc || typeof doc != 'object' || Array.isArray(doc))
+		return bad(_('Not a wanguard-antidpi library export.'));
+	if (doc.app != 'wanguard-antidpi' || doc.schema != 1)
+		return bad(_('Not a wanguard-antidpi library export (schema mismatch).'));
+	if (!Array.isArray(doc.profiles))
+		return bad(_('Not a wanguard-antidpi library export (no profile list).'));
+
+	var taken = {};
+	(uci.sections('wanguard-antidpi') || []).forEach(function(s) {
+		taken[s['.name']] = true;
+	});
+	var sidMap = {};
+	var uniqueSid = function(base) {
+		var b = String(base || 'imp').replace(/[^a-zA-Z0-9_]/g, '_')
+			.replace(/^[^a-zA-Z0-9]+/, '').slice(0, 48);
+		if (!b.length)
+			b = 'imp';
+		var cand = b, n = 2;
+		while (taken[cand]) {
+			cand = b + '_' + n;
+			n++;
+		}
+		taken[cand] = true;
+		return cand;
+	};
+	/* a doc ref resolves to the import's remapped sid, else to an existing
+	 * section (a partial export referencing local sections), else dangling */
+	var resolveRef = function(ref) {
+		if (!ref)
+			return '';
+		if (sidMap[ref] != null)
+			return sidMap[ref];
+		if (taken[ref])
+			return ref;
+		return null;
+	};
+
+	/* lists first (policies reference them), then profiles, then policies */
+	(Array.isArray(doc.lists) ? doc.lists : []).forEach(function(l) {
+		var orig = String(l.sid || '');
+		var sid = uniqueSid(orig);
+		sidMap[orig] = sid;
+		uci.add('wanguard-antidpi', 'domainlist', sid);
+		uci.set('wanguard-antidpi', sid, 'name',
+			(typeof l.name == 'string' && l.name.length) ? l.name : sid);
+		uci.set('wanguard-antidpi', sid, 'domains',
+			(Array.isArray(l.domains) ? l.domains : [])
+				.filter(function(d) { return typeof d == 'string' && d.length; }));
+		out.lists++;
+	});
+
+	(Array.isArray(doc.profiles) ? doc.profiles : []).forEach(function(p) {
+		var orig = String(p.sid || '');
+		var label = (typeof p.name == 'string' && p.name.length) ? p.name : (orig || '?');
+		var words = (Array.isArray(p.words) ? p.words : [])
+			.filter(function(w) { return typeof w == 'string' && w.length; });
+		/* the same guards as the editor (invalid input is never staged) */
+		var spaced = words.filter(function(w) { return /\s/.test(w); });
+		if (spaced.length) {
+			out.warnings.push(_('Skipped profile "%s": a strategy word carries whitespace (%s).')
+				.format(label, spaced.join(', ')));
+			return;
+		}
+		var lint = profilesLintWords(words);
+		if (lint) {
+			out.warnings.push(_('Skipped profile "%s": %s').format(label, lint));
+			return;
+		}
+		var sid = uniqueSid(orig);
+		sidMap[orig] = sid;
+		uci.add('wanguard-antidpi', 'profile', sid);
+		uci.set('wanguard-antidpi', sid, 'name', label);
+		if (words.length)
+			uci.set('wanguard-antidpi', sid, 'strategy_words', words);
+		uci.set('wanguard-antidpi', sid, 'enabled',
+			(p.enabled === false || p.enabled == '0') ? '0' : '1');
+		var proto = (typeof p.proto == 'string') ? p.proto.split(' ')
+			.filter(function(t) { return [ 'tcp', 'udp', 'quic' ].indexOf(t) >= 0; }) : [];
+		if (proto.length)
+			uci.set('wanguard-antidpi', sid, 'proto', proto.join(' '));
+		if (typeof p.color == 'string' && PROFILE_COLORS[p.color])
+			uci.set('wanguard-antidpi', sid, 'color', p.color);
+		if (typeof p.note == 'string' && p.note.length)
+			uci.set('wanguard-antidpi', sid, 'note', p.note);
+		if (typeof p.preset == 'string' && p.preset.length)
+			uci.set('wanguard-antidpi', sid, 'preset', p.preset);
+		out.profiles++;
+	});
+
+	(Array.isArray(doc.policies) ? doc.policies : []).forEach(function(p) {
+		var orig = String(p.sid || '');
+		var label = (typeof p.name == 'string' && p.name.length) ? p.name : (orig || '?');
+		if (POLICY_ACTIONS.indexOf(p.action) < 0) {
+			out.warnings.push(_('Skipped policy "%s": unknown action (%s).').format(label, String(p.action)));
+			return;
+		}
+		var listRef = (typeof p.domainlist == 'string') ? p.domainlist : '';
+		var listNew = resolveRef(listRef);
+		if (listRef && listNew == null) {
+			out.warnings.push(_('Skipped policy "%s": its domain list "%s" is not in the file and not on this router.')
+				.format(label, listRef));
+			return;
+		}
+		var profNew = '';
+		if (p.action == 'strategy') {
+			var profRef = (typeof p.profile == 'string') ? p.profile : '';
+			profNew = resolveRef(profRef);
+			if (profNew == null) {
+				out.warnings.push(_('Skipped policy "%s": its strategy profile "%s" is not in the file and not on this router.')
+					.format(label, profRef));
+				return;
+			}
+		}
+		var protos = (typeof p.proto == 'string') ? p.proto.split(' ')
+			.filter(function(t) { return POLICY_PROTOS.indexOf(t) >= 0; }) : [];
+		if (!protos.length) {
+			out.warnings.push(_('Skipped policy "%s": no known protocol token.').format(label));
+			return;
+		}
+		var dg = (typeof p.device_group == 'string') ? p.device_group : '';
+		var dgNew = dg ? resolveRef(dg) : '';
+		if (dg && dgNew == null) {
+			out.warnings.push(_('Device group "%s" is not on this router - policy "%s" staged without it.')
+				.format(dg, label));
+			dgNew = '';
+		}
+		var sid = uniqueSid(orig);
+		sidMap[orig] = sid;
+		uci.add('wanguard-antidpi', 'policy', sid);
+		uci.set('wanguard-antidpi', sid, 'name', label);
+		uci.set('wanguard-antidpi', sid, 'priority',
+			(typeof p.priority == 'string' && /^[0-9]+$/.test(p.priority)) ? p.priority : '100');
+		uci.set('wanguard-antidpi', sid, 'domainlist', listNew);
+		uci.set('wanguard-antidpi', sid, 'proto', protos.join(' '));
+		uci.set('wanguard-antidpi', sid, 'action', p.action);
+		if (p.action == 'strategy')
+			uci.set('wanguard-antidpi', sid, 'profile', profNew);
+		if (dgNew)
+			uci.set('wanguard-antidpi', sid, 'device_group', dgNew);
+		uci.set('wanguard-antidpi', sid, 'enabled',
+			(p.enabled === false || p.enabled == '0') ? '0' : '1');
+		out.policies++;
+	});
+	return out;
+}
+
+/* the file input path: read the chosen file in the browser, then hand the
+ * text to the pure consumer; every failure is an honest inline error */
+function profilesImportText(text) {
+	var xr = state.profiles.xfer;
+	xr.error = null;
+	xr.note = null;
+	var doc = null;
+	try { doc = JSON.parse(text); }
+	catch (e) {
+		xr.error = _('The file is not valid JSON.');
+		renderProfiles();
+		return;
+	}
+	var res = profilesImportDoc(doc);
+	if (res.error != null) {
+		xr.error = res.error;
+		renderProfiles();
+		return;
+	}
+	xr.note = res;
+	state.profiles.deleteArm = null;
+	if (state.profiles.editor != null) {
+		state.profiles.editor = null;
+		state.profiles.draft = null;
+		delete state.profiles.errors.editor;
+	}
+	profilesMarkDirty();
+	renderProfiles();
+}
+
+function profilesImportFile(file) {
+	var xr = state.profiles.xfer;
+	if (typeof FileReader == 'undefined') {
+		xr.error = _('This browser cannot read files - copy the JSON content manually.');
+		renderProfiles();
+		return;
+	}
+	var rd = new FileReader();
+	rd.onload = function() { profilesImportText(String(rd.result)); };
+	rd.onerror = function() {
+		xr.error = _('The file could not be read.');
+		renderProfiles();
+	};
+	try { rd.readAsText(file); }
+	catch (e) {
+		xr.error = _('The file could not be read.');
+		renderProfiles();
+	}
+}
+
+/* the per-row last-check statement (#132, from `status.probe`): the probe
+ * measures DOMAINS under the whole strategy, so a row chip can honestly
+ * claim only coverage - an enabled profile takes part in the measured
+ * strategy while the report is strategy-current; anything else is the
+ * honest "not tested" (the disabled rows carry their own saved/not-applied
+ * phrasing directly on the row). An old CLI degrades to no chip at all -
+ * the Strategy effectiveness row owns that degradation. */
+function profilesCheckChip(p) {
+	if (!p.enabled)
+		return null;
+	var s = probeSurface();
+	if (!s.avail || s.doc == null)
+		return null;
+	var d = s.doc;
+	if (d.state == 'running')
+		return chipEl({ cls: 'wg-ad-chip-muted', label: _('check running'),
+			title: _('A domain check is running - its result covers this strategy') });
+	if (d.state == 'done' && Array.isArray(d.verdicts) && d.verdicts.length) {
+		if (d.strategy_current === true)
+			return chipEl({ cls: 'wg-ad-chip-muted', label: _('checked %s').format(probeTimeLabel(d.tested_at)),
+				title: _('The last effectiveness check covered the current strategy (this profile takes part in it)') });
+		return chipEl({ cls: 'wg-ad-chip-warn', label: _('strategy changed after the check'),
+			title: _('The report predates the current strategy - run a fresh domain check (Tests & Logs)') });
+	}
+	return chipEl({ cls: 'wg-ad-chip-muted', label: _('not tested') });
+}
+
+/* the export / import card (#132): the honest #64 caption up front, the
+ * export checkboxes (lists/policies optional, profiles always), the file
+ * input, the last import summary/warnings */
+function profilesXferCard() {
+	var xr = state.profiles.xfer;
+	var card = E('div', { 'class': 'wg-ad-panel' }, [
+		E('h3', {}, [ _('Library export / import') ]),
+		E('p', { 'class': 'wg-ad-hint' }, [
+			_('Stays on this router - nothing is published. The file only moves your own settings between your own installs.') ])
+	]);
+	var xrow = E('div', { 'class': 'wg-ad-formrow' }, [
+		E('span', { 'class': 'wg-ad-hint' }, [ _('Export:') ])
+	]);
+	[ [ 'exportLists', _('include domain lists') ],
+	  [ 'exportPolicies', _('include policies') ] ].forEach(function(t) {
+		xrow.appendChild(E('span', { 'style': 'display:inline-flex;gap:.3em;align-items:center' }, [
+			E('input', {
+				'type': 'checkbox',
+				'change': ui.createHandlerFn(null, function(ev) {
+					xr[t[0]] = !!(ev && ev.target && ev.target.checked);
+				})
+			}),
+			t[1]
+		]));
+	});
+	xrow.appendChild(E('button', {
+		'class': 'btn cbi-button',
+		'click': ui.createHandlerFn(null, profilesExportDownload)
+	}, [ _('Export JSON') ]));
+	card.appendChild(xrow);
+
+	card.appendChild(E('div', { 'class': 'wg-ad-formrow' }, [
+		E('span', { 'class': 'wg-ad-hint' }, [ _('Import:') ]),
+		E('input', {
+			'type': 'file',
+			'accept': 'application/json,.json',
+			'change': ui.createHandlerFn(null, function(ev) {
+				var f = (ev && ev.target && ev.target.files && ev.target.files[0]) || null;
+				if (f)
+					profilesImportFile(f);
+			})
+		})
+	]));
+
+	if (xr.error != null)
+		card.appendChild(E('div', { 'class': 'wg-ad-error' }, [ xr.error ]));
+	if (xr.note != null) {
+		card.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+			_('Staged %d profile(s), %d list(s), %d policy(s) - review and apply.')
+				.format(xr.note.profiles, xr.note.lists, xr.note.policies) ]));
+		xr.note.warnings.forEach(function(w) {
+			card.appendChild(E('div', { 'class': 'wg-ad-hint' }, [ '\u26a0 ' + w ]));
+		});
+	}
+	return card;
 }
 
 /* after the shared pipeline committed (or the router deltas were reverted),
@@ -4184,10 +4571,23 @@ function profilesListRow(m, p, idx) {
 	protoBadges.forEach(function(b) {
 		row.appendChild(chipEl({ cls: 'wg-ad-chip-muted', label: b }));
 	});
+	/* the words origin (#128) rides the list too (#132): the chip derives
+	 * from the bookmark + the byte-exact comparison, never from a flag */
+	row.appendChild(profilesOriginChip(p.words, p.preset));
+	if (typeof p.note == 'string' && p.note.length)
+		row.appendChild(E('span', { 'class': 'wg-ad-hint', 'title': p.note },
+			[ '\u201c' + p.note + '\u201d' ]));
 	if (!p.enabled)
-		row.appendChild(E('span', { 'class': 'wg-ad-hint' }, [ _('skipped on the render') ]));
+		/* the library concept (#132): a disabled profile is a saved entry,
+		 * not an applied one */
+		row.appendChild(E('span', { 'class': 'wg-ad-hint' }, [ _('saved - not applied to the strategy') ]));
 	else if (p.words.length == 0)
 		row.appendChild(E('span', { 'class': 'wg-ad-hint' }, [ _('no words - contributes nothing to the strategy') ]));
+	else {
+		var chk = profilesCheckChip(p);
+		if (chk != null)
+			row.appendChild(chk);
+	}
 	if (p.policies > 0)
 		row.appendChild(chipEl({ cls: 'wg-ad-chip-muted', label: '%d policy(s)'.format(p.policies) }));
 	else
@@ -4626,6 +5026,9 @@ function buildProfilesView() {
 		list.appendChild(profilesListRow(m, p, idx));
 	});
 	frag.appendChild(list);
+
+	/* the library export / import card (#132) */
+	frag.appendChild(profilesXferCard());
 
 	/* the drawer (New/Edit) */
 	var panel = (state.profiles.editor != null) ? profilesEditorPanel(m) : null;
@@ -6194,6 +6597,12 @@ return L.Class.extend({
 	profilesMove: profilesMove,
 	profilesAdoptLegacy: profilesAdoptLegacy,
 	profilesAfterConfigChange: profilesAfterConfigChange,
+	profilesExportDoc: profilesExportDoc,
+	profilesExportDownload: profilesExportDownload,
+	profilesImportDoc: profilesImportDoc,
+	profilesImportText: profilesImportText,
+	profilesXferCard: profilesXferCard,
+	profilesCheckChip: profilesCheckChip,
 	policiesModel: policiesModel,
 	policiesArgvKey: policiesArgvKey,
 	POLICY_ACTIONS: POLICY_ACTIONS,

@@ -423,6 +423,20 @@ global.document = {
 	}
 };
 
+/* FileReader stub (#132): readAsText completes synchronously from the
+ * file's __text payload - the same contract the browser's reader exposes
+ * (result + onload/onerror) */
+global.FileReader = class {
+	readAsText(file) {
+		if (file == null || file.__text == null) {
+			if (this.onerror) this.onerror();
+			return;
+		}
+		this.result = file.__text;
+		if (this.onload) this.onload();
+	}
+};
+
 /* poll stub: the real LuCI poll.add(fn, interval) + poll.remove(fn); the
  * interval is recorded so suites can assert the fast probe poll (#130)
  * registers at 2 s and removes itself when the job ends */
@@ -1882,10 +1896,15 @@ suite('#84/#85 profiles: drawer, presets, badges, reorder, guards', async () => 
 	await tick();
 	ok('drawer closed', btn('Close') == null);
 
+	/* the drawer's enabled toggle (scoped: the #132 export card also keeps
+	 * checkboxes on this tab, so the tab-wide finder hits the wrong one) */
+	const drawerBox = () => findAll(findByClass(ad.state.bodyNode, 'wg-ad-editor'),
+		(n) => n.tag === 'input' && n.attrs.type === 'checkbox')[0] || null;
+
 	/* ==== F. enabled toggle off -> disabled row ==== */
 	click(findAll(ad.state.bodyNode, (n) => n.tag === 'button' && flat(n) === 'Edit')[0]);
 	await tick();
-	fire(checkboxes()[0], 'change', { target: { checked: false } });
+	fire(drawerBox(), 'change', { target: { checked: false } });
 	await tick();
 	ok('disabled staged', uciGet('prof_tcp_main', 'enabled') === '0');
 	/* disabling a profile WITH words changes the render -> restart badge */
@@ -1896,11 +1915,11 @@ suite('#84/#85 profiles: drawer, presets, badges, reorder, guards', async () => 
 	ok('row carries the off style + disabled chip', offRow &&
 		offRow.attrs.class.indexOf('wg-ad-profrow-off') >= 0 &&
 		findAll(offRow, (n) => ((n.attrs || {}).class || '').indexOf('wg-ad-chip') >= 0).map(flat).map((s) => s.trim()).includes('disabled'));
-	ok('row skip hint', flat(offRow).includes('skipped on the render'));
+	ok('row skip hint', flat(offRow).includes('saved - not applied to the strategy'));
 	/* back on */
 	click(findAll(ad.state.bodyNode, (n) => n.tag === 'button' && flat(n) === 'Edit')[0]);
 	await tick();
-	fire(checkboxes()[0], 'change', { target: { checked: true } });
+	fire(drawerBox(), 'change', { target: { checked: true } });
 	await tick();
 	ok('re-enabled -> restart badge back', texts().includes('Strategy changed - apply restarts the engine'));
 	click(btn('Close'));
@@ -1991,10 +2010,10 @@ suite('#84/#85 profiles: drawer, presets, badges, reorder, guards', async () => 
 	await tick();
 	ok('color-only edit on committed words -> metadata-only badge', texts().includes('Metadata only - the engine stays untouched'), texts());
 	/* disable with words on committed truth -> restart (render changes) */
-	fire(checkboxes()[0], 'change', { target: { checked: false } });
+	fire(drawerBox(), 'change', { target: { checked: false } });
 	await tick();
 	ok('disable on committed words -> restart badge', texts().includes('Strategy changed - apply restarts the engine'));
-	fire(checkboxes()[0], 'change', { target: { checked: true } });
+	fire(drawerBox(), 'change', { target: { checked: true } });
 	await tick();
 	click(btn('Discard edits'));
 	await tick(); await tick();
@@ -3902,6 +3921,381 @@ suite('#131 fix wizard: legacy adopt (F2), degradation, honesty corners', async 
 	await tick(); await tick();
 	ok('drawer: close drops the wizard (the entry stays)',
 		ad.state.wizard.open === false && !texts().includes('Pick a symptom and the domain'));
+});
+
+/* ==================== #132 library export/import ==================== */
+
+suite('#132 export/import: round-trip without loss, guards, honest captions', async () => {
+	const CAT_SRC = fs.readFileSync(path.join(REPO, 'router', 'strategies.json'), 'utf8');
+	const WORD_ENTRIES = JSON.parse(CAT_SRC).strategies.filter((e) => Array.isArray(e.words));
+	const WORD0 = WORD_ENTRIES[0];
+	const WORD1 = WORD_ENTRIES[1];
+
+	/* committed seed: two profiles (a library-derived one with the full
+	 * metadata spread + a disabled custom one), two lists, one source group,
+	 * two policies (a strategy policy with a device_group ref + a bypass) */
+	const SEED = {
+		prof_alpha: { '.type': 'profile', name: 'Alpha', proto: 'tcp',
+			strategy_words: WORD0.words.slice(), enabled: '1',
+			color: 'blue', note: 'works on my line', preset: WORD0.id },
+		prof_beta: { '.type': 'profile', name: 'Beta', proto: 'quic',
+			strategy_words: [ '--filter-udp=443', '--payload=quic_initial', '--lua-desync=fake:repeats=3' ],
+			enabled: '0', color: 'orange' },
+		list_media: { '.type': 'domainlist', name: 'Video domains',
+			domains: [ 'zeta.example' ] },
+		list_other: { '.type': 'domainlist', name: 'Other',
+			domains: [ 'omega.example' ] },
+		grp_office: { '.type': 'source', name: 'Office',
+			networks: [ '192.0.2.0/24' ], enabled: '1' },
+		pol_one: { '.type': 'policy', name: 'One', priority: '50',
+			domainlist: 'list_media', proto: 'tcp', action: 'strategy',
+			profile: 'prof_alpha', enabled: '1', device_group: 'grp_office' },
+		pol_two: { '.type': 'policy', name: 'Two', priority: '200',
+			domainlist: 'list_other', proto: 'udp', action: 'bypass', enabled: '1' }
+	};
+
+	/* the mutable probe key (#132 row chips ride the status document) */
+	let PROBE_KEY = { state: 'done', tested_at: 1700000000,
+		verdicts: [ { domain: 'delta.example', verdict: 'helps' } ],
+		progress: null, strategy_current: true };
+	let presetsMode = 'ok';
+	const buildDoc = () => JSON.stringify({
+		service: { enabled: true, pid: '9', uptime_s: 9 },
+		engine: { pid: '9', version: 'nfqws2 v1.0.8', profiles: 0, profile_sections: [],
+			policies: 0, policy_sections: [], hostlists: [], running_argv: null },
+		nft: { table_present: true,
+			counters: { tcp: { packets: 1, bytes: 1 }, udp: { packets: 1, bytes: 1 } } },
+		tunnel: { hosts: [], entries: [], update_interval_h: 6, expire_hours: 24,
+			cron: { ok: true, lines: 1 } },
+		whitelist: { mode: 'blanket', domains: [], file: { exists: false, mtime: null } },
+		mihomo: { state: 'installed', mark: '0x10000000', install_on_start: true,
+			backup: true, running: true, api: null, config: '/x', config_missing: false },
+		scope: { enabled: false, sources: [] },
+		pending: { count: 0, sections: [] },
+		events: [],
+		probe: PROBE_KEY,
+		strategy_warnings: [],
+		degraded: {}
+	});
+	const APPLY_OK = JSON.stringify({ ok: true, partial: false, steps: { engine: 'noop' } });
+
+	SERVER = freshServer(SEED);
+	UCI = makeUci(SERVER);
+	RPC.routes['file.exec'] = (cmd, params) => {
+		const sub = (params && params[0]) || '';
+		if (sub === 'status') return Promise.resolve({ code: 0, stdout: buildDoc(), stderr: '' });
+		if (sub === 'engine-cmdline') return Promise.resolve({ code: 0, stdout: BASE_CMDLINE, stderr: '' });
+		if (sub === 'apply') return Promise.resolve({ code: 0, stdout: APPLY_OK, stderr: '' });
+		if (sub === 'presets') return (presetsMode === 'ok')
+			? Promise.resolve({ code: 0, stdout: CAT_SRC, stderr: '' })
+			: Promise.resolve({ code: 2, stdout: '', stderr: 'wanguard-antidpi: unknown command: presets' });
+		return Promise.resolve({ code: 2, stdout: '', stderr: 'unexpected: ' + sub });
+	};
+
+	const committed = () => SERVER.committed['wanguard-antidpi'];
+	const sidsOf = (t) => Object.keys(committed())
+		.filter((sid) => committed()[sid] && committed()[sid]['.type'] === t);
+	const fileInput = () => findAll(ad.state.bodyNode,
+		(n) => n.tag === 'input' && n.attrs.type === 'file')[0] || null;
+	const xferCheckboxes = () => checkboxes().filter((c) => flat(c.parentNode).indexOf('include') === 0);
+
+	ad = loadCore();
+	v = loadView(ad);
+	await v.load();
+	v.render();
+	await ad.refresh(); ad.update();
+	ad.switchTab('profiles');
+	await tick(); await tick();
+
+	/* ==== A. the honest caption (#64) ==== */
+	ok('caption: stays on this router, nothing is published',
+		texts().includes('Stays on this router - nothing is published'), texts());
+	ok('caption: the file only moves settings between own installs',
+		texts().includes('The file only moves your own settings between your own installs'), texts());
+	ok('the file input renders', fileInput() != null);
+	ok('two export checkboxes (lists + policies)', xferCheckboxes().length === 2, xferCheckboxes().length);
+
+	/* ==== B. the row additions: note, origin, saved/not-applied, last check ==== */
+	ok('row note rides the list', texts().includes('works on my line'), texts());
+	ok('origin chip on a library row',
+		chips().some((c) => c.indexOf('from library:') === 0), chips());
+	ok('origin chip on a bookmark-less row', chips().includes('custom'), chips());
+	ok('disabled row: saved, not applied (the library concept)',
+		texts().includes('saved - not applied to the strategy'), texts());
+	ok('enabled rows carry the last check (done + strategy current)',
+		chips().some((c) => c.indexOf('checked ') === 0), chips());
+	ok('no stale-strategy chip while the report is current',
+		!chips().includes('strategy changed after the check'), chips());
+
+	PROBE_KEY = Object.assign({}, PROBE_KEY, { strategy_current: false });
+	await ad.refresh(); ad.update();
+	ad.renderProfiles();
+	await tick(); await tick();
+	ok('stale report: the strategy-changed chip warns',
+		chips().includes('strategy changed after the check'), chips());
+	ok('stale report: no fresh checked chip',
+		!chips().some((c) => c.indexOf('checked ') === 0), chips());
+
+	PROBE_KEY = Object.assign({}, PROBE_KEY, { state: 'running',
+		verdicts: null, strategy_current: null });
+	await ad.refresh(); ad.update();
+	ad.renderProfiles();
+	await tick(); await tick();
+	ok('running check shows on the rows', chips().includes('check running'), chips());
+
+	PROBE_KEY = { state: 'idle', tested_at: null, verdicts: null, progress: null, strategy_current: null };
+	await ad.refresh(); ad.update();
+	ad.renderProfiles();
+	await tick(); await tick();
+	ok('never-tested rows say so honestly', chips().filter((c) => c === 'not tested').length >= 1, chips());
+
+	/* an old CLI (no probe key at all) degrades to no chip - the Strategy
+	 * effectiveness row owns that degradation */
+	const bareDoc = JSON.parse(buildDoc());
+	delete bareDoc.probe;
+	RPC.routes['file.exec'] = (cmd, params) => {
+		const sub = (params && params[0]) || '';
+		if (sub === 'status')
+			return Promise.resolve({ code: 0, stdout: JSON.stringify(bareDoc), stderr: '' });
+		if (sub === 'presets') return (presetsMode === 'ok')
+			? Promise.resolve({ code: 0, stdout: CAT_SRC, stderr: '' })
+			: Promise.resolve({ code: 2, stdout: '', stderr: 'wanguard-antidpi: unknown command: presets' });
+		return Promise.resolve({ code: 0, stdout: BASE_CMDLINE, stderr: '' });
+	};
+	await ad.refresh(); ad.update();
+	ad.renderProfiles();
+	await tick(); await tick();
+	ok('old CLI: no last-check chip at all',
+		!chips().some((c) => c === 'not tested' || c.indexOf('checked ') === 0), chips());
+
+	/* restore the live-status route for the rest of the suite */
+	RPC.routes['file.exec'] = (cmd, params) => {
+		const sub = (params && params[0]) || '';
+		if (sub === 'status') return Promise.resolve({ code: 0, stdout: buildDoc(), stderr: '' });
+		if (sub === 'engine-cmdline') return Promise.resolve({ code: 0, stdout: BASE_CMDLINE, stderr: '' });
+		if (sub === 'apply') return Promise.resolve({ code: 0, stdout: APPLY_OK, stderr: '' });
+		if (sub === 'presets') return (presetsMode === 'ok')
+			? Promise.resolve({ code: 0, stdout: CAT_SRC, stderr: '' })
+			: Promise.resolve({ code: 2, stdout: '', stderr: 'wanguard-antidpi: unknown command: presets' });
+		return Promise.resolve({ code: 2, stdout: '', stderr: 'unexpected: ' + sub });
+	};
+
+	/* ==== C. the pure export builder ==== */
+	const doc1 = JSON.parse(JSON.stringify(ad.profilesExportDoc(true, true)));
+	ok('doc: app marker + schema', doc1.app === 'wanguard-antidpi' && doc1.schema === 1, doc1);
+	ok('doc: exported_at parses', !isNaN(Date.parse(doc1.exported_at)), doc1.exported_at);
+	ok('doc: both profiles carried', doc1.profiles.length === 2, doc1.profiles.length);
+	const pa = doc1.profiles.find((p) => p.sid === 'prof_alpha');
+	ok('doc: the library profile carries everything',
+		pa && pa.name === 'Alpha' && pa.enabled === true && pa.proto === 'tcp' &&
+		pa.color === 'blue' && pa.note === 'works on my line' && pa.preset === WORD0.id &&
+		JSON.stringify(pa.words) === JSON.stringify(WORD0.words), pa);
+	const pb = doc1.profiles.find((p) => p.sid === 'prof_beta');
+	ok('doc: the disabled profile carries disabled=false + empty metadata',
+		pb && pb.enabled === false && pb.note === '' && pb.preset === '' &&
+		JSON.stringify(pb.words) === JSON.stringify(SEED.prof_beta.strategy_words), pb);
+	ok('doc: both lists carried', doc1.lists && doc1.lists.length === 2 &&
+		doc1.lists.find((l) => l.sid === 'list_media').domains.join(',') === 'zeta.example', doc1.lists);
+	ok('doc: both policies carried', doc1.policies && doc1.policies.length === 2, doc1.policies);
+	const po = doc1.policies.find((p) => p.sid === 'pol_one');
+	ok('doc: the strategy policy carries its refs',
+		po && po.action === 'strategy' && po.profile === 'prof_alpha' &&
+		po.domainlist === 'list_media' && po.device_group === 'grp_office' &&
+		po.priority === '50' && po.proto === 'tcp', po);
+
+	const docBare = ad.profilesExportDoc(false, false);
+	ok('doc: lists/policies omitted when unchecked',
+		docBare.lists === undefined && docBare.policies === undefined &&
+		docBare.profiles.length === 2, Object.keys(docBare));
+
+	/* the export button path: the checkboxes wire the state; the download
+	 * itself degrades honestly outside a browser (no URL.createObjectURL) */
+	fire(xferCheckboxes()[0], 'change', { target: { checked: true } });
+	fire(xferCheckboxes()[1], 'change', { target: { checked: true } });
+	await tick();
+	click(btn('Export JSON'));
+	await tick(); await tick();
+	ok('export checkboxes keep their state across a re-render',
+		xferCheckboxes()[0].attrs.checked === undefined && ad.state.profiles.xfer.exportLists === true,
+		[xferCheckboxes().length, ad.state.profiles.xfer.exportLists]);
+	ok('the download degrades honestly outside a browser',
+		texts().indexOf('The download did not start') >= 0, texts());
+
+	/* ==== D. the round trip: export -> wipe -> import (byte-exact) ==== */
+	SERVER.committed['wanguard-antidpi'] = Object.fromEntries(
+		Object.entries(committed()).filter(([ sid, s ]) =>
+			!s || !['profile', 'domainlist', 'policy'].includes(s['.type'])));
+	UCI.unload('wanguard-antidpi');
+	await ad.refresh(); ad.update();
+	ad.renderProfiles();
+	await tick(); await tick();
+	ok('wipe: no profiles/lists/policies remain',
+		sidsOf('profile').length === 0 && sidsOf('domainlist').length === 0 &&
+		sidsOf('policy').length === 0, [ sidsOf('profile'), sidsOf('domainlist'), sidsOf('policy') ]);
+
+	const res1 = ad.profilesImportDoc(doc1);
+	ok('import: full doc stages with no warnings',
+		res1.error == null && res1.warnings.length === 0 &&
+		res1.profiles === 2 && res1.lists === 2 && res1.policies === 2, res1);
+	UCI.save();
+	await UCI.apply();
+	ok('round-trip: every profile sid restored', doc1.profiles.every((pe) =>
+		committed()[pe.sid] && committed()[pe.sid]['.type'] === 'profile'), sidsOf('profile'));
+	doc1.profiles.forEach((pe) => {
+		const s = committed()[pe.sid];
+		ok(`round-trip: ${pe.sid} words byte-exact`,
+			JSON.stringify(s.strategy_words) === JSON.stringify(pe.words), s.strategy_words);
+		ok(`round-trip: ${pe.sid} name/enabled/proto/color/note/preset`,
+			s.name === pe.name &&
+			(s.enabled == '1') === pe.enabled &&
+			(s.proto || '') === pe.proto &&
+			(s.color || '') === pe.color &&
+			(s.note || '') === pe.note &&
+			(s.preset || '') === pe.preset, s);
+	});
+	doc1.lists.forEach((le) => {
+		const s = committed()[le.sid];
+		ok(`round-trip: list ${le.sid} domains byte-exact`,
+			s && JSON.stringify(s.domains) === JSON.stringify(le.domains), s);
+	});
+	doc1.policies.forEach((pe) => {
+		const s = committed()[pe.sid];
+		ok(`round-trip: policy ${pe.sid} restored`,
+			s && s.action === pe.action && s.domainlist === pe.domainlist &&
+			s.priority === pe.priority && s.proto === pe.proto &&
+			(s.enabled == '1') === pe.enabled &&
+			(pe.action === 'strategy' ? s.profile === pe.profile : true), s);
+		ok(`round-trip: policy ${pe.sid} device_group kept (the group is local)`,
+			(s.device_group || '') === (pe.device_group || ''), s);
+	});
+	ok('round-trip: the profile order is the file order',
+		JSON.stringify(sidsOf('profile')) === JSON.stringify(doc1.profiles.map((p) => p.sid)),
+		sidsOf('profile'));
+
+	/* ==== E. the collision import: suffixes + remapped refs ==== */
+	const res2 = ad.profilesImportDoc(doc1);
+	ok('collision import: all sections stage again',
+		res2.error == null && res2.warnings.length === 0 &&
+		res2.profiles === 2 && res2.lists === 2 && res2.policies === 2, res2);
+	UCI.save();
+	await UCI.apply();
+	const ca = committed()['prof_alpha_2'];
+	ok('collision: the _2 suffix carries the words byte-exact',
+		ca && JSON.stringify(ca.strategy_words) === JSON.stringify(WORD0.words), ca);
+	const p2 = committed()['pol_one_2'];
+	ok('collision: the policy refs remap to the _2 sections',
+		p2 && p2.domainlist === 'list_media_2' && p2.profile === 'prof_alpha_2' &&
+		p2.device_group === 'grp_office', p2);
+
+	/* ==== F. the guards: partial docs stage honestly with named warnings ==== */
+	const res3 = ad.profilesImportDoc({
+		app: 'wanguard-antidpi', schema: 1,
+		profiles: [
+			{ sid: 'prof_bad', name: 'Bad words', enabled: true,
+				words: [ '--filter-tcp=443', '--payload=tls_client_hello --flag' ] },
+			{ sid: 'prof_starved', name: 'Starved', enabled: true,
+				words: [ '--filter-tcp=443', '--lua-desync=fakedsplit:pos=midsld' ] },
+			{ sid: 'prof_good', name: 'Good', enabled: false,
+				words: WORD1.words.slice(), proto: 'quic' }
+		],
+		policies: [
+			{ sid: 'pol_badact', name: 'BA', domainlist: 'list_media',
+				proto: 'tcp', action: 'nuke', enabled: true },
+			{ sid: 'pol_dangling', name: 'Dangling', domainlist: 'list_missing',
+				proto: 'tcp', action: 'bypass', enabled: true },
+			{ sid: 'pol_noproto', name: 'NP', domainlist: 'list_media',
+				proto: 'grpc', action: 'bypass', enabled: true },
+			{ sid: 'pol_dg', name: 'DG', domainlist: 'list_media',
+				proto: 'tcp', action: 'bypass', enabled: true, device_group: 'grp_missing' }
+		]
+	});
+	ok('guards: the doc stages partially (2 skipped profiles, 3 skipped policies)',
+		res3.error == null && res3.profiles === 1 && res3.policies === 1, res3);
+	ok('guards: 6 named warnings (2 profiles, 3 skipped policies, 1 downgrade)',
+		res3.warnings.length === 6, res3.warnings);
+	ok('guards: the whitespace words are named',
+		res3.warnings.some((w) => w.indexOf('Skipped profile "Bad words"') === 0 &&
+			w.indexOf('--payload=tls_client_hello --flag') >= 0), res3.warnings);
+	ok('guards: the starved lua desync is named',
+		res3.warnings.some((w) => w.indexOf('Skipped profile "Starved"') === 0 &&
+			w.indexOf('--lua-desync=fakedsplit:pos=midsld') >= 0), res3.warnings);
+	ok('guards: the unknown action is named',
+		res3.warnings.some((w) => w.indexOf('Skipped policy "BA"') === 0 &&
+			w.indexOf('nuke') >= 0), res3.warnings);
+	ok('guards: the dangling list ref is named',
+		res3.warnings.some((w) => w.indexOf('Skipped policy "Dangling"') === 0 &&
+			w.indexOf('list_missing') >= 0), res3.warnings);
+	ok('guards: the missing device group downgrades, not skips',
+		res3.warnings.some((w) => w.indexOf('grp_missing') >= 0 &&
+			w.indexOf('staged without it') >= 0), res3.warnings);
+	UCI.save();
+	await UCI.apply();
+	ok('guards: only the clean profile staged',
+		committed()['prof_good'] && !committed()['prof_bad'] && !committed()['prof_starved'] &&
+		committed()['prof_good'].enabled === '0', sidsOf('profile'));
+	ok('guards: only the group-downgraded policy staged',
+		committed()['pol_dg'] && !committed()['pol_badact'] &&
+		!committed()['pol_dangling'] && !committed()['pol_noproto'] &&
+		committed()['pol_dg'].device_group === undefined, sidsOf('policy'));
+
+	/* the rejected documents stage nothing */
+	const beforeRejected = sidsOf('profile').length;
+	ok('reject: null', ad.profilesImportDoc(null).error != null);
+	ok('reject: wrong app', ad.profilesImportDoc({ app: 'other', schema: 1, profiles: [] }).error != null);
+	ok('reject: wrong schema', ad.profilesImportDoc({ app: 'wanguard-antidpi', schema: 9, profiles: [] }).error != null);
+	ok('reject: no profile list', ad.profilesImportDoc({ app: 'wanguard-antidpi', schema: 1 }).error != null);
+	ok('reject: nothing staged', sidsOf('profile').length === beforeRejected);
+
+	/* ==== G. the UI path: the file input through FileReader ==== */
+	PROBE_KEY = { state: 'done', tested_at: 1700000000,
+		verdicts: [ { domain: 'delta.example', verdict: 'helps' } ],
+		progress: null, strategy_current: true };
+	RPC.routes['file.exec'] = (cmd, params) => {
+		const sub = (params && params[0]) || '';
+		if (sub === 'status') return Promise.resolve({ code: 0, stdout: buildDoc(), stderr: '' });
+		if (sub === 'engine-cmdline') return Promise.resolve({ code: 0, stdout: BASE_CMDLINE, stderr: '' });
+		if (sub === 'apply') return Promise.resolve({ code: 0, stdout: APPLY_OK, stderr: '' });
+		if (sub === 'presets') return (presetsMode === 'ok')
+			? Promise.resolve({ code: 0, stdout: CAT_SRC, stderr: '' })
+			: Promise.resolve({ code: 2, stdout: '', stderr: 'wanguard-antidpi: unknown command: presets' });
+		return Promise.resolve({ code: 2, stdout: '', stderr: 'unexpected: ' + sub });
+	};
+	await ad.refresh(); ad.update();
+	ad.renderProfiles();
+	await tick(); await tick();
+
+	fire(fileInput(), 'change', { target: { files: [ { __text: 'this is not json' } ] } });
+	await tick(); await tick();
+	ok('a non-JSON file is an honest inline error',
+		texts().includes('The file is not valid JSON.'), texts());
+	ok('a non-JSON file stages nothing',
+		!texts().includes('review and apply'), texts());
+
+	fire(fileInput(), 'change', { target: { files: [ {
+		__text: JSON.stringify({ app: 'other', schema: 1, profiles: [] }) } ] } });
+	await tick(); await tick();
+	ok('a wrong-schema file names the mismatch',
+		texts().includes('Not a wanguard-antidpi library export (schema mismatch).'), texts());
+
+	const doc4 = { app: 'wanguard-antidpi', schema: 1,
+		profiles: [ { sid: 'prof_fresh', name: 'Fresh', enabled: true,
+			words: WORD1.words.slice(), proto: 'quic', note: 'imported note' } ] };
+	fire(fileInput(), 'change', { target: { files: [ { __text: JSON.stringify(doc4) } ] } });
+	await tick(); await tick();
+	ok('a valid file stages with the summary line',
+		texts().includes('Staged 1 profile(s), 0 list(s), 0 policy(s) - review and apply.'), texts());
+	ok('the import marks the tab dirty (the shared pipeline takes over)',
+		ad.state.profiles.dirty === true, ad.state.profiles.dirty);
+	ok('the imported row renders (note + origin + words)',
+		texts().includes('imported note') && chips().includes('custom'), texts());
+	ok('the apply card shows the honest restart badge (words drifted)',
+		texts().includes('Strategy changed - apply restarts the engine'), texts());
+
+	/* the discard drops both the staging and the summary */
+	click(btn('Discard edits'));
+	await tick(); await tick();
+	ok('discard drops the import summary',
+		!texts().includes('review and apply') && ad.state.profiles.dirty === false, texts());
 });
 
 /* ==================== #127 strategy library sync ==================== */

@@ -151,7 +151,7 @@ The feed ships `luci-app-wanguard-antidpi`, a single page under
 | Tab | What it manages |
 |---|---|
 | Overview | the live strategy (profile blocks derived from the rendered engine argv), tunnel-protection status, validation checks, the pending-changes bar |
-| Profiles | named strategy profiles (desync words, one engine `--new` block each), order/color metadata, the strategy library presets (`presets`) |
+| Profiles | named strategy profiles (desync words, one engine `--new` block each), order/color metadata, the strategy library presets (`presets`), the user's own library: note/origin/last-check per row and client-side export/import as JSON (#132) |
 | Policies | ordered match -> action rules: a domain list + protocols route to a strategy profile, pass unmodified, or nothing (first match wins) |
 | Domain lists | the SNI lists policies match on, and the desync mode (blanket / whitelist) |
 | Sources | the forward-source scope (issue #102): LAN CIDR groups opt their forward traffic into the queue, read-only auto group marks, live per-source counters |
@@ -225,6 +225,33 @@ editor keeps working. The words themselves live under the collapsed
 path), and every profile carries an optional free-form **note**
 (`profile.note`). The header "+ New profile" button jumps to the
 Profiles tab with the drawer already open.
+
+Since #132 the profile list is the **library view**: each row carries the
+origin chip, the note, and a last-check statement derived from
+`status.probe` - "checked <time>" while the report covers the current
+strategy, a warning once the strategy changed after the check, "check
+running" during a measurement, "not tested" otherwise (an old CLI shows
+no chip at all). A disabled profile reads **"saved - not applied to the
+strategy"**: it stays in the library without contributing to the render.
+
+The **Library export / import** card moves that library between your own
+installs, entirely client-side (export from the uci view, import through
+the same staged pipeline - no new CLI, no ACL changes, nothing leaves the
+browser except the file you save): **stays on this router - nothing is
+published**. Export produces a schema-tagged JSON document
+(`wanguard-antidpi-library.json`) with the profiles - name, words,
+enabled, proto/color/note metadata, the `preset` bookmark - plus the
+domain lists and policies you opt into. Import validates the document,
+stages everything through `uci.add`/`uci.set` (the Review & Apply button
+and its restart badge take over from there) and never stages what it
+cannot stage honestly: a profile whose words carry whitespace or a
+starved lua desync is skipped with a named warning, an unknown action or
+a dangling list/profile reference skips the policy, and a policy whose
+device group is missing on the target router stages **without** the
+group reference (the group is local addressing and is never exported).
+Section ids stay stable when they are free and get the `_2` suffix on
+collision, with every policy reference remapped - export, wipe, import
+restores the words byte-exactly.
 
 ![Policies tab - a bypass policy scoping the strategy](docs/screenshots/policies.png)
 
