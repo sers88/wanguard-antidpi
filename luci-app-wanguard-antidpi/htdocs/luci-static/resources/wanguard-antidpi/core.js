@@ -148,7 +148,8 @@ var state = {
 			startBusy: false, /* a Start/Cancel rpc is in flight */
 			report: null,   /* the full probe report doc (probe report --json) */
 			reportError: null, /* rpc/parse failure of the last report fetch */
-			syncedAt: null  /* the tested_at of the last report sync (one fetch per finished run) */
+			syncedAt: null, /* the tested_at of the last report sync (one fetch per finished run) */
+			domainNode: null /* the live input node (the Check-another-domain focus) */
 		},
 		probeHost: null   /* the probe card holder - patched by the fast poll */
 	},
@@ -718,8 +719,12 @@ function probeEffectiveness() {
 			return { ok: null, detail: _('Not tested for the current strategy - the strategy changed after this check') };
 		var base = _('Helps on %d of %d domains').format(helps, d.verdicts.length);
 		var when = (d.tested_at != null) ? _(' (checked %s)').format(probeTimeLabel(d.tested_at)) : '';
-		if (d.strategy_current === true)
-			return { ok: (helps > 0), detail: base + when };
+		if (d.strategy_current === true) {
+			/* helps > 0 = a green ok; helps == 0 is NOT a failure - the
+			 * measurement found no effect (a busy strategy is not a broken
+			 * one), the red FAILED mark stays reserved for the error state */
+			return { ok: (helps > 0) ? true : null, detail: base + when };
+		}
 		return { ok: null, detail: base + _(' (the current strategy could not be compared - the render failed)') };
 	}
 	return { ok: null, detail: _('Not tested - run a domain check (Tests & Logs)') };
@@ -874,6 +879,19 @@ function probeLegLabel(leg) {
 	return leg.class || '?';
 }
 
+/* the domains of the last finished run (the report's plan, or the status
+ * summary) - the Re-run triage action re-runs THESE, whatever the input
+ * currently holds */
+function probeLastDomains() {
+	var ps = state.tests.probe;
+	if (ps.report != null && ps.report.domains != null && ps.report.domains.length)
+		return ps.report.domains;
+	var d = probeSurface().doc;
+	if (d != null && d.verdicts != null && d.verdicts.length)
+		return d.verdicts.map(function(v) { return v.domain; });
+	return null;
+}
+
 /* the Check a domain card: one domain per check (the CLI accepts up to
  * five), the advanced row carries attempts/timeout, the progress rides
  * the 2 s fast poll, the results table grows as domains complete. */
@@ -899,14 +917,23 @@ function testsProbeCard(loadError) {
 	var running = probeRunning();
 
 	/* the domain input: the user's own lists suggest, free entry allowed */
+	var domInput = E('input', {
+		'class': 'wg-ad-search', 'type': 'text', 'list': 'wg-ad-probe-domains',
+		'placeholder': _('Domain to check'),
+		'value': ps.domain,
+		'disabled': (running || ps.startBusy) ? '' : null,
+		'input': function(ev) {
+			ps.domain = ev.target.value;
+			/* a stale inline error must not outlive its cause */
+			if (ps.error != null) {
+				ps.error = null;
+				probeRenderProbeCard();
+			}
+		}
+	});
+	ps.domainNode = domInput;
 	card.appendChild(E('div', { 'class': 'wg-ad-formrow' }, [
-		E('input', {
-			'class': 'wg-ad-search', 'type': 'text', 'list': 'wg-ad-probe-domains',
-			'placeholder': _('Domain to check'),
-			'value': ps.domain,
-			'disabled': (running || ps.startBusy) ? '' : null,
-			'input': function(ev) { ps.domain = ev.target.value; }
-		}),
+		domInput,
 		E('datalist', { 'id': 'wg-ad-probe-domains' },
 			probeSuggestionDomains().map(function(dm) {
 				return E('option', { 'value': dm });
@@ -1004,12 +1031,19 @@ function testsProbeCard(loadError) {
 			/* the triage actions (the verdict tells WHERE to go next) */
 			card.appendChild(E('div', { 'class': 'wg-ad-actions' }, [
 				E('button', { 'class': 'btn cbi-button',
-					'click': ui.createHandlerFn(null, testsProbeStart)
+					'click': ui.createHandlerFn(null, function() {
+						testsProbeStart(probeLastDomains());
+					})
 				}, [ _('Re-run') ]),
 				E('button', { 'class': 'btn cbi-button',
 					'click': ui.createHandlerFn(null, function() {
 						ps.domain = '';
+						ps.error = null;
 						probeRenderProbeCard();
+						/* put the cursor into the fresh input (a real DOM
+						 * nicety; the harness nodes have no focus) */
+						if (ps.domainNode != null && typeof ps.domainNode.focus == 'function')
+							ps.domainNode.focus();
 					})
 				}, [ _('Check another domain') ]),
 				E('button', { 'class': 'btn cbi-button',
@@ -1042,11 +1076,20 @@ function testsProbeCard(loadError) {
 	return card;
 }
 
-function testsProbeStart() {
+function testsProbeStart(domainsOverride) {
 	var ps = state.tests.probe;
 	ps.error = null;
-	var domain = (ps.domain || '').replace(/^\s+|\s+$/g, '').toLowerCase();
-	if (!domainIsValid(domain)) {
+	/* the triage Re-run passes the LAST CHECKED domains (the report's
+	 * plan), not the input text - Re-run must re-run what was measured
+	 * even after the input was cleared or changed */
+	var domains = (domainsOverride != null)
+		? (Array.isArray(domainsOverride) ? domainsOverride.slice() : [ domainsOverride ])
+		: [ ps.domain ];
+	domains = domains.map(function(d) {
+		return String(d == null ? '' : d).replace(/^\s+|\s+$/g, '').toLowerCase();
+	}).filter(function(d) { return d.length > 0; });
+	var allValid = domains.length > 0 && domains.every(function(d) { return domainIsValid(d); });
+	if (!allValid) {
 		ps.error = _('Enter a valid domain (for example example.org).');
 		probeRenderProbeCard();
 		return;
@@ -1071,8 +1114,10 @@ function testsProbeStart() {
 	ps.startBusy = true;
 	state.busy = true;
 	probeRenderProbeCard();
-	callCli(CLI, [ 'probe', 'start', '--domain', domain,
-		'--attempts', String(attempts), '--timeout', String(timeout) ]).then(function(res) {
+	var args = [ 'probe', 'start' ];
+	domains.forEach(function(d) { args = args.concat([ '--domain', d ]); });
+	args = args.concat([ '--attempts', String(attempts), '--timeout', String(timeout) ]);
+	callCli(CLI, args).then(function(res) {
 		ps.startBusy = false;
 		state.busy = false;
 		if (res && res.code != 0) {
@@ -5246,5 +5291,6 @@ return L.Class.extend({
 	testsProbeCard: testsProbeCard,
 	testsProbeStart: testsProbeStart,
 	testsProbeCancel: testsProbeCancel,
+	probeLastDomains: probeLastDomains,
 	copyText: copyText
 });

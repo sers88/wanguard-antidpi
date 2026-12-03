@@ -3263,6 +3263,51 @@ suite('#130 domain check: card, progress, verdict, validation line, warnings, de
 	click(btn('Cancel check'));
 	await tick(); await tick(); await tick(); await tick();
 
+	/* -- N2. the triage semantics (the live-acceptance feedback): Re-run
+	 *    re-runs the LAST CHECKED domains whatever the input holds; a
+	 *    stale error clears as soon as the input is edited; a 0-of-N
+	 *    verdict is muted, not FAILED -- */
+	PROBE_KEY = { state: 'done', tested_at: 1700000500,
+		verdicts: [ { domain: 'alpha.example', verdict: 'helps' } ],
+		progress: null, strategy_current: true };
+	REPORT = { schema: 1, state: 'done', pid: 42, started_at: 1700000450, finished_at: 1700000500,
+		domains: [ 'alpha.example' ], attempts: 2, timeout: 6,
+		strategy_argv: [ '--filter-tcp=443' ], warnings: [],
+		results: [ { domain: 'alpha.example',
+			route: { state: 'direct', chain: 'DIRECT', detail: null },
+			plain: { class: 'tls_drop', mixed: false, attempts: [] },
+			desync: { class: 'ok', mixed: false, attempts: [] },
+			verdict: 'helps', reason: 'plain tls_drop, desync ok' } ],
+		error: null };
+	await gotoTests();
+	ok('triage: the finished run shows the triage actions', btn('Re-run') != null);
+	type(inputByPh('Domain to check'), 'zz');
+	click(btn('Start check'));
+	await tick(); await tick();
+	ok('triage: an invalid input shows the inline error',
+		texts().includes('Enter a valid domain'));
+	type(inputByPh('Domain to check'), 'alpha.example');
+	await tick();
+	ok('triage: editing the input clears the stale inline error',
+		!texts().includes('Enter a valid domain'));
+	type(inputByPh('Domain to check'), '');
+	click(btn('Re-run'));
+	await tick(); await tick();
+	ok('triage: Re-run uses the report plan, not the (empty) input',
+		LAST_START_ARGS.join(' ').indexOf('probe start --domain alpha.example ') == 0,
+		LAST_START_ARGS);
+	/* drain the running state */
+	click(btn('Cancel check'));
+	await tick(); await tick(); await tick(); await tick();
+	/* a 0-of-N run is a measurement, not a failure: muted mark */
+	PROBE_KEY = { state: 'done', tested_at: 1700000600,
+		verdicts: [ { domain: 'alpha.example', verdict: 'no_effect' } ],
+		progress: null, strategy_current: true };
+	await gotoTests();
+	ok('validation row 0 of N: muted mark with the factual line',
+		effMarkCls().indexOf('wg-ad-check-muted') >= 0 &&
+		texts().includes('Helps on 0 of 1 domains'));
+
 	/* -- N. the Strategy warnings chip: live argv + the check document -- */
 	STRATEGY_WARNINGS = [ 'block 1: --lua-desync=multisplit has no --payload= before it in the block - the engine starts the function inert' ];
 	await ad.refresh(); ad.update(); await tick();
