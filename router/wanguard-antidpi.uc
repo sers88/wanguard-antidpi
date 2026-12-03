@@ -85,6 +85,35 @@
 //                   exits 1 naming the entry; a missing file exits 1
 //                   asking for the package. Read-only: words live in UCI,
 //                   the catalog only DESCRIBES what the engine can do
+//   explain <host> [--json]
+//                   coverage precheck for the probe (issue #129, spike-96
+//                   §5.2 precheck 1): is this host under desync on the
+//                   router path, and through which policy / whitelist /
+//                   catch-all? Instant, pure function of the rendered
+//                   config, diagnostic-safe (a broken config answers with
+//                   an error note instead of dying)
+//   probe start --domain D [--domain D...] [--attempts N] [--timeout S]
+//   probe report [--json] | probe cancel
+//                   the effectiveness probe (#129, spike-96 §5.2): an
+//                   honest A/B of whether the current strategy helps a
+//                   domain - plain curl vs the same curl through the
+//                   mihomo mixed-port (the real LAN path) - zero
+//                   mutations. Runs as a DETACHED worker (a LuCI rpc call
+//                   is cut at ~20 s, the budget is up to 120 s): start
+//                   spawns it and returns, report polls the tmpfs JSON,
+//                   cancel kills it. One job at a time (pidfile with
+//                   stale cleanup + a spawn guard), <= 5 domains,
+//                   1-3 attempts, 3-10 s per attempt, budget <= 120 s.
+//                   Per-attempt classification: ok / tls_reset / tls_drop
+//                   / tcp_unreachable / dns_block / tcp_refused / tls_cert
+//                   / proxy_unavailable / inconclusive. Per-domain
+//                   verdict: helps / no_effect / breaks / not_needed /
+//                   not_applicable / inconclusive - valid for the reported
+//                   hostlist-normalized strategy argv only (status carries
+//                   it as probe.strategy_current). A route precheck
+//                   (held CONNECT + GET /connections) marks domains that
+//                   leave through a proxy or fail at the mihomo leg.
+//                   DRYRUN prints the plan and spawns nothing
 //
 // DRYRUN contract: WANGUARD_ANTIDPI_DRYRUN=1 makes every state-changing
 // command print what it would do, touch nothing, exit 0. This is how the
@@ -2602,6 +2631,1058 @@ function cmd_events() {
 		print(ev.lines[i] + '\n');
 }
 
+function apply_argv_without_hostlist(a) {
+	let r = [];
+	for (let i = 0; i < length(a); i++)
+		if (substr(a[i], 0, 11) != '--hostlist=')
+			push(r, a[i]);
+	return r;
+}
+
+function apply_argv_equal(a, b) {
+	if (length(a) != length(b))
+		return false;
+	for (let i = 0; i < length(a); i++)
+		if (a[i] != b[i])
+			return false;
+	return true;
+}
+
+function strategy_lint_warnings(words) {
+	// structural lint (issue #126): a `--lua-desync=` word that has no
+	// `--payload=` BEFORE it in the same profile block (blocks split on
+	// --new; the engine contract binds a lua function to the packet type
+	// payload-declared earlier in its block) never receives packets - the
+	// engine starts it INERT (CPU 0%, traffic unchanged; no error is
+	// produced). --intercept=0 cannot see this (probe P-L: rc 0), so the
+	// lint stays a warn, never a die: the argv is legal syntax, just
+	// useless as written.
+	let warns = [];
+	let starved = [];
+	let fed = false;
+	let block = 1;
+	for (let i = 0; i < length(words); i++) {
+		if (words[i] == '--new') {
+			for (let j = 0; j < length(starved); j++)
+				push(warns, 'block ' + block + ': ' + starved[j] +
+					' has no --payload= before it in the block - the engine starts the function inert');
+			starved = [];
+			fed = false;
+			block++;
+			continue;
+		}
+		if (substr(words[i], 0, 10) == '--payload=')
+			fed = true;
+		else if (!fed && substr(words[i], 0, 13) == '--lua-desync=')
+			push(starved, words[i]);
+	}
+	for (let j = 0; j < length(starved); j++)
+		push(warns, 'block ' + block + ': ' + starved[j] +
+			' has no --payload= before it in the block - the engine starts the function inert');
+	return warns;
+}
+
+// ---------------------------------------------------------------------------
+// Effectiveness probe (issue #129, spike-96 design §5.2): an honest A/B
+// measurement of whether the CURRENT strategy helps a domain, with zero
+// mutations (no UCI, no nft, no engine signals). Both legs share ONE TLS
+// stack (the same curl build on both sides - DPI can be fingerprint
+// selective, so the desync leg never uses the mihomo delay API):
+//   plain  = curl from the router (unmarked, never reaches the queue)
+//   desync = the same curl through the mihomo mixed-port (the real LAN
+//            path: mihomo -> DIRECT -> routing-mark -> queue -> engine)
+// The measurement runs as a DETACHED worker (one job at a time): a LuCI
+// rpc call is cut at ~20 s (rpctimeout) while the probe budget is up to
+// 120 s, so start/report/cancel are separate short calls and the report
+// lives in /var/run/wanguard-antidpi/probe.json (tmpfs: after a reboot
+// nothing was tested). Boundaries: <= 5 user-specified domains, 1-3
+// attempts, 3-10 s per attempt, total budget <= 120 s, strictly
+// sequential.
+//
+// Classification (per attempt, from the curl exit code + timings only -
+// error strings are build-dependent and never parsed, spike-96 §8):
+//   ok | tls_reset | tls_drop | tcp_unreachable | dns_block | tcp_refused
+//   | tls_cert | proxy_unavailable | inconclusive
+// Verdict per domain (the spike-96 §5.2 table): helps | no_effect |
+// breaks | not_needed | not_applicable | inconclusive. The report carries
+// the strategy argv WITHOUT the --hostlist words (the same normalization
+// as apply_engine_decision): a verdict is valid only for that argv, and
+// the status probe key compares it against a fresh render
+// (strategy_current).
+// ---------------------------------------------------------------------------
+
+const PROBE_DIR = '/var/run/wanguard-antidpi';
+const PROBE_REPORT = PROBE_DIR + '/probe.json';
+const PROBE_PLAN = PROBE_DIR + '/probe.plan.json';
+const PROBE_PIDFILE = PROBE_DIR + '/probe.pid';
+const PROBE_SPAWNMARK = PROBE_DIR + '/spawning';
+const PROBE_LOG = PROBE_DIR + '/probe.log';
+const PROBE_MAX_DOMAINS = 5;
+const PROBE_MAX_ATTEMPTS = 3;
+const PROBE_MIN_TIMEOUT = 3;
+const PROBE_MAX_TIMEOUT = 10;
+const PROBE_BUDGET = 120;       // seconds, hard cap over the whole plan
+const PROBE_ATTEMPT_PAUSE = 1;  // seconds between attempts / before a leg
+const PROBE_ROUTE_ALLOW = 5;    // worst-case seconds of one route precheck
+const PROBE_SPAWN_GRACE = 15;   // seconds a spawn mark stays fresh
+
+function probe_mihomo_ports() {
+	// mixed-port + REST controller + secret from the live mihomo config;
+	// die-free (the worker and the status surface report the error, they
+	// never die on it). The secret is re-derived per call and never lands
+	// in argv or in any file under /var/run.
+	let m = load_mihomo();
+	let text = readfile(m.conffile);
+	if (text == null)
+		return { error: 'mihomo config missing (' + m.conffile + ') - the desync leg has no proxy to ride' };
+	let mp = find_root_opt(text, 'mixed-port');
+	if (mp == null)
+		return { error: 'no mixed-port in the mihomo config - the desync leg has no path (add mixed-port to the mihomo config)' };
+	let port = opt_value(mp.line);
+	if (port == null || match(port, /^[0-9]+$/) == null)
+		return { error: 'mixed-port is not numeric in the mihomo config - the desync leg has no path' };
+	let sec = find_root_opt(text, 'secret');
+	let secret = null;
+	if (sec != null) {
+		let sv = opt_value(sec.line);
+		if (sv != null && length(sv) > 0)
+			secret = sv;
+	}
+	return { mixed: port, api: api_endpoint(text), secret: secret };
+}
+
+function probe_pidfile_read() {
+	let t = readfile(PROBE_PIDFILE);
+	if (t == null)
+		return 0;
+	t = trim(t);
+	if (match(t, /^[0-9]+$/) == null)
+		return 0;
+	return int(t);
+}
+
+function probe_pid_alive(pid) {
+	if (pid == null || pid <= 0)
+		return false;
+	return system('kill -0 ' + pid + ' 2>/dev/null') == 0;
+}
+
+function probe_worker_alive(pid) {
+	// pid alive AND it is actually a probe worker: the pidfile survives a
+	// hard crash, and pid recycling must never make a cancel kill an
+	// innocent process (or wedge the slot for start)
+	if (!probe_pid_alive(pid))
+		return false;
+	let cl = status_proc_cmdline('' + pid);
+	if (cl == null)
+		return false; // a zombie owns the pid - treat the slot as free
+	for (let i = 0; i < length(cl); i++)
+		if (cl[i] == '__probe-run')
+			return true;
+	return false;
+}
+
+function probe_spawnmark_fresh() {
+	let st = stat(PROBE_SPAWNMARK);
+	return (st != null && (time() - st.mtime) < PROBE_SPAWN_GRACE);
+}
+
+function probe_write_report(doc) {
+	// atomic publish (tmp + rename): a mid-write report must never be
+	// observed torn by a concurrent `probe report`/status poll (#71
+	// lesson: a torn write is indistinguishable from data loss)
+	check_write(PROBE_DIR + '/probe.tmp', writefile(PROBE_DIR + '/probe.tmp', sprintf('%J', doc)));
+	system('mv ' + sh_quote(PROBE_DIR + '/probe.tmp') + ' ' + sh_quote(PROBE_REPORT));
+}
+
+function probe_read_report() {
+	let raw = readfile(PROBE_REPORT);
+	if (raw == null)
+		return null;
+	let doc;
+	try {
+		doc = json(raw);
+	} catch (e) {
+		return null;
+	}
+	return (type(doc) == 'object') ? doc : null;
+}
+
+function probe_getpid() {
+	// ucode has no getpid(): the parent pid of a spawned shell IS this
+	// process (verified in the container)
+	let fp = popen('sh -c \'echo $PPID\'', 'r');
+	let v = trim((fp != null) ? fp.read('all') : '');
+	if (fp != null)
+		fp.close();
+	return (match(v, /^[0-9]+$/) != null) ? int(v) : 0;
+}
+
+function probe_cleanup_stale() {
+	// pidfile without a live probe worker behind it (reboot, kill -9,
+	// crash, pid recycling) must never wedge the single job slot; a fresh
+	// spawn mark means a worker is still between spawn and its first
+	// pidfile write - keep
+	let pid = probe_pidfile_read();
+	if (pid > 0) {
+		if (probe_worker_alive(pid))
+			return; // a live worker owns the slot
+	} else if (probe_spawnmark_fresh()) {
+		return; // spawn in flight
+	}
+	if (stat(PROBE_PIDFILE) != null)
+		unlink(PROBE_PIDFILE);
+	if (stat(PROBE_SPAWNMARK) != null)
+		unlink(PROBE_SPAWNMARK);
+	// a worker that died hard left a forever-running report behind:
+	// correct it so every reader (report, status tick) sees the truth
+	let doc = probe_read_report();
+	if (doc != null && doc.state == 'running') {
+		doc.state = 'interrupted';
+		doc.finished_at = time();
+		probe_write_report(doc);
+	}
+}
+
+function probe_host_suffix_match(host, domain) {
+	// the nfqws2 hostlist semantics: exact match or a subdomain of it
+	if (host == domain)
+		return true;
+	if (length(host) <= length(domain))
+		return false;
+	return substr(host, length(host) - length(domain) - 1, length(domain) + 1) == '.' + domain;
+}
+
+function probe_explain_host(host) {
+	// PURE function of the rendered config (spike-96 §5.2 precheck 1):
+	// is this host under desync ON THE ROUTER PATH (mihomo DIRECT -
+	// router-origin traffic never carries a source-group mark, #102/#104,
+	// so a group-scoped policy match falls through to the later blocks),
+	// and which block owns it? Diagnostic-safe: a broken config answers
+	// with an error entry instead of dying - the render is probed in a
+	// CHILD (die() inside the render is an exit, not a catchable
+	// exception), the walk below only uses the die-free loaders.
+	let r = { host: host, covered: null, source: 'error', policy: null, note: null };
+	let fp = popen(CLI_SELF + ' engine-cmdline 2>&1', 'r');
+	let out = (fp != null) ? fp.read('all') : '';
+	let rc = (fp != null) ? fp.close() : -1;
+	if (rc != 0) {
+		let lines = split(trim(out), '\n');
+		let msg = (length(lines) > 0) ? trim(lines[length(lines) - 1]) : 'render failed';
+		r.note = 'config does not render: ' + msg;
+		return r;
+	}
+	let hint = null;
+	let strategy = null;
+	try {
+		strategy = profile_strategy_words();
+	} catch (e) {
+		strategy = null;
+	}
+	if (strategy == null)
+		strategy = load_config().opt;
+	let has_strategy = (strategy != null && length(strategy) > 0);
+	let is_ip = (match(host, /^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$/) != null);
+	if (is_ip) {
+		// bare-IP TLS carries no SNI: --hostlist scoping cannot match it,
+		// a blanket (unscoped) desync still applies
+		let w = load_whitelist();
+		if (w.enabled != '1' && has_strategy) {
+			r.covered = true;
+			r.source = 'catch-all';
+			r.note = 'bare-IP TLS carries no SNI - hostlist scoping cannot match it, the unscoped catch-all desyncs it';
+		} else {
+			r.covered = false;
+			r.source = 'none';
+			r.note = (w.enabled == '1')
+				? 'bare-IP TLS carries no SNI and whitelist mode scopes by hostname - outside the scope'
+				: 'bare-IP TLS carries no SNI and there are no strategy words - nothing desyncs';
+		}
+		return r;
+	}
+	// 1. policies, render order = first match (nfqws2 profile semantics).
+	// policy_render() has already validated the refs above; the per-block
+	// walk uses the rendered block order (first match wins) and the policy
+	// meta from the raw sections
+	let pol = policy_render();
+	let ps = load_policies();
+	let lists = load_domainlists();
+	let group_hint = null;
+	if (pol != null) {
+		for (let bi = 0; bi < length(pol.blocks); bi++) {
+			let b = pol.blocks[bi];
+			let meta = null;
+			for (let pi = 0; pi < length(ps); pi++)
+				if (ps[pi].id == b.policy)
+					meta = ps[pi];
+			if (meta == null || !meta.enabled)
+				continue;
+			let dl = null;
+			for (let li = 0; li < length(lists); li++)
+				if (lists[li].sid == b.list)
+					dl = lists[li];
+			if (dl == null)
+				continue;
+			let hit = false;
+			for (let di = 0; di < length(dl.domains); di++)
+				if (probe_host_suffix_match(host, dl.domains[di])) {
+					hit = true;
+					break;
+				}
+			if (!hit)
+				continue;
+			if (length(meta.device_group) > 0) {
+				// group-scoped block: its --filter-mark never matches
+				// router-origin traffic - it falls through to the later
+				// blocks for the probe path (#104 contract)
+				group_hint = 'policy "' + meta.name + '" matches but is scoped to device group "' +
+					meta.device_group + '" - not on the router path';
+				continue;
+			}
+			r.covered = (meta.action == 'strategy');
+			r.source = 'policy';
+			r.policy = {
+				id: meta.id, name: meta.name, action: meta.action,
+				proto: meta.proto, list: dl.name != '' ? dl.name : dl.sid,
+				device_group: meta.device_group
+			};
+			r.note = (meta.action == 'bypass')
+				? 'bypass policy - matching traffic passes unmodified'
+				: 'policy-owned strategy block (first match)';
+			if (group_hint != null)
+				r.note += '; ' + group_hint;
+			return r;
+		}
+	}
+	// 2. whitelist mode: suffix match against the merged hostlist (#82)
+	let src = whitelist_sources();
+	if (src.enabled == '1') {
+		let merged = whitelist_merged(src);
+		let wl_hit = null;
+		for (let i = 0; i < length(merged); i++)
+			if (probe_host_suffix_match(host, merged[i])) {
+				wl_hit = merged[i];
+				break;
+			}
+		if (wl_hit != null) {
+			r.covered = has_strategy;
+			r.source = has_strategy ? 'whitelist' : 'none';
+			r.note = 'whitelist suffix match (' + wl_hit + ')' +
+				(has_strategy ? ' - the catch-all desyncs it' : ' but there are no strategy words - nothing desyncs');
+		} else {
+			r.covered = false;
+			r.source = 'none';
+			r.note = 'whitelist mode - the host is outside every list and passes unmodified';
+		}
+		if (group_hint != null)
+			r.note += '; ' + group_hint;
+		return r;
+	}
+	// 3. blanket mode: everything queued rides the catch-all (when it has
+	// words - an empty strategy renders a no-op engine)
+	r.covered = has_strategy;
+	r.source = has_strategy ? 'catch-all' : 'none';
+	if (!has_strategy)
+		r.note = 'no strategy words anywhere - the engine is a no-op';
+	if (group_hint != null)
+		r.note = ((r.note != null) ? r.note + '; ' : '') + group_hint;
+	return r;
+}
+
+function cmd_explain() {
+	let want_json = false;
+	let host = null;
+	for (let i = 1; i < length(ARGV); i++) {
+		let a = ARGV[i];
+		if (a == '--json')
+			want_json = true;
+		else if (substr(a, 0, 1) == '-') {
+			warn('explain: unknown option "' + a + '"\n');
+			exit(2);
+		} else if (host == null) {
+			host = a;
+		} else {
+			warn('explain: exactly one host expected\n');
+			exit(2);
+		}
+	}
+	if (host == null) {
+		warn('usage: wanguard-antidpi explain <host> [--json]\n');
+		exit(2);
+	}
+	let is_ip = (match(host, /^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$/) != null);
+	if (!is_ip && !valid_hostname(host)) {
+		warn('explain: "' + host + '" is not a valid DNS hostname or IPv4 address\n');
+		exit(2);
+	}
+	let r = probe_explain_host(host);
+	if (want_json) {
+		printf('%J\n', r);
+		return;
+	}
+	print('host: ' + r.host + '\n');
+	print('covered: ' + ((r.covered == null) ? 'unknown' : (r.covered ? 'yes' : 'no')) +
+		' (source: ' + r.source + ')\n');
+	if (r.policy != null) {
+		let protos = '';
+		for (let i = 0; i < length(r.policy.proto); i++)
+			protos += ((i > 0) ? ',' : '') + r.policy.proto[i];
+		print('policy: ' + r.policy.id + ' (name: ' + r.policy.name + ', action: ' + r.policy.action +
+			', list: ' + r.policy.list + ', proto: ' + protos + ')' + '\n');
+	}
+	if (r.note != null)
+		print('note: ' + r.note + '\n');
+}
+
+function probe_route_check(host, mm) {
+	// spike-96 P-C: the route a domain takes through mihomo is visible via
+	// a HELD CONNECT (busybox nc, timed stdin - no new dependency, C8):
+	// while held, the connection shows up in GET /connections with its
+	// chains; blind sampling catches 0-3 of 10 fast requests, so the hold
+	// is mandatory. A DIRECT chain = the desync leg is valid; any other
+	// outbound = the domain rides a proxy and anti-DPI is not on the
+	// path; no record at all = mihomo could not connect (dead upstream or
+	// a dropped SYN - C3: the 200 on CONNECT is not an indicator).
+	if (mm.api == null)
+		return { state: 'unavailable', chain: null, detail: 'no external-controller in the mihomo config - route not checked' };
+	let payload = 'CONNECT ' + host + ':443 HTTP/1.1\r\nHost: ' + host + ':443\r\n\r\n';
+	let script = '( printf %s ' + sh_quote(payload) + '; sleep 4 ) | nc 127.0.0.1 ' + mm.mixed +
+		' >/dev/null 2>&1 & echo $!';
+	let hp = popen('sh -c ' + sh_quote(script), 'r');
+	let hpid = trim((hp != null) ? hp.read('all') : '');
+	if (hp != null)
+		hp.close();
+	// the REST secret rides a header FILE, never argv (the reload contract)
+	let hdrargs = '';
+	if (mm.secret != null) {
+		check_write(AUTH_TMP, writefile(AUTH_TMP, 'Authorization: Bearer ' + mm.secret + '\n'));
+		hdrargs = '-H @' + sh_quote(AUTH_TMP) + ' ';
+	}
+	let found = null;
+	let fetch_ok = 0;
+	for (let i = 0; i < 3; i++) {
+		system('sleep 1');
+		let fp = popen('curl -s -m 3 ' + hdrargs + sh_quote('http://' + mm.api + '/connections') + ' 2>/dev/null', 'r');
+		let txt = (fp != null) ? fp.read('all') : '';
+		let rc = (fp != null) ? fp.close() : -1;
+		if (rc == 7)
+			break; // the controller itself refused - polling cannot recover it
+		if (rc != 0 || length(trim(txt)) == 0)
+			continue;
+		fetch_ok++;
+		let doc;
+		try {
+			doc = json(txt);
+		} catch (e) {
+			continue;
+		}
+		let conns = (type(doc) == 'object' && type(doc.connections) == 'array') ? doc.connections : [];
+		for (let j = 0; j < length(conns); j++) {
+			let c = conns[j];
+			if (type(c) != 'object' || type(c.metadata) != 'object')
+				continue;
+			if (c.metadata.host != host)
+				continue;
+			let dp = (c.metadata.destinationPort != null) ? '' + c.metadata.destinationPort : '';
+			if (dp != '' && dp != '443')
+				continue;
+			found = c;
+			break;
+		}
+		if (found != null)
+			break;
+	}
+	if (mm.secret != null)
+		unlink(AUTH_TMP);
+	if (hpid != '' && match(hpid, /^[0-9]+$/) != null)
+		system('kill ' + hpid + ' 2>/dev/null');
+	if (found == null && fetch_ok == 0)
+		return { state: 'unavailable', chain: null, detail: 'the mihomo connections API is unreachable - route not checked' };
+	if (found == null)
+		return { state: 'no_connection', chain: null, detail: 'no connection record while holding CONNECT - mihomo could not connect (dead upstream or a dropped SYN)' };
+	let chains = (type(found.chains) == 'array') ? found.chains : [];
+	let name = '';
+	let direct = false;
+	for (let j = 0; j < length(chains); j++) {
+		name += ((j > 0) ? ' -> ' : '') + '' + chains[j];
+		if (chains[j] == 'DIRECT')
+			direct = true;
+	}
+	return { state: direct ? 'direct' : 'proxy', chain: name, detail: null };
+}
+
+function probe_classify(a, leg) {
+	// exit-code + timing classification (spike-96 §5.2): decided WITHOUT
+	// parsing curl error text (build-dependent); the raw error line rides
+	// along as `detail` for the human report.
+	let rc = a.rc;
+	let tc = (a.time_connect != null) ? +a.time_connect : 0;
+	let ta = (a.time_appconnect != null) ? +a.time_appconnect : 0;
+	if (rc == 0)
+		return 'ok';
+	if (a.remote_ip == '0.0.0.0' || a.remote_ip == '::')
+		return 'dns_block'; // resolved to a null IP (DNS-layer block)
+	if (rc == 6)
+		return 'dns_block'; // no answer at all - DNS layer either way
+	if (rc == 5)
+		return 'proxy_unavailable'; // the proxy name itself failed to resolve
+	if (rc == 7 && leg == 'desync' && a.remote_ip != null &&
+	    substr(a.remote_ip, 0, 9) == '127.0.0.1')
+		return 'proxy_unavailable'; // the mixed-port refused the leg
+	if (rc == 7)
+		return 'tcp_refused';
+	if (rc == 28) {
+		if (ta > 0)
+			return 'tls_drop'; // handshake done, data strangled to the timeout
+		if (tc > 0)
+			return 'tls_drop'; // TCP up, TLS handshake hung to the timeout
+		return 'tcp_unreachable'; // SYN never answered - the IP-block class
+	}
+	if (rc == 35 || rc == 56)
+		return 'tls_reset';
+	if (rc == 60)
+		return 'tls_cert';
+	return 'inconclusive';
+}
+
+function probe_attempt_run(host, leg, mixed, timeout) {
+	// one TLS handshake + GET, body discarded; the METRICS line + the RC
+	// line are the only contract. The plain leg pins --noproxy so a stray
+	// shell proxy env cannot turn it into a second desync leg.
+	let cmd = 'curl --noproxy \'*\' -s -o /dev/null --max-time ' + timeout +
+		' --connect-timeout ' + timeout +
+		((leg == 'desync') ? ' -x http://127.0.0.1:' + mixed : '') +
+		' -w \'METRICS %{http_code} %{remote_ip} %{time_connect} %{time_appconnect} %{time_total}\\n\'' +
+		' ' + sh_quote('https://' + host + '/') + ' 2>&1; echo RC:$?';
+	let fp = popen(cmd, 'r');
+	let out = (fp != null) ? fp.read('all') : '';
+	if (fp != null)
+		fp.close();
+	let a = {
+		leg: leg, rc: -1, http_code: null, remote_ip: null,
+		time_connect: null, time_appconnect: null, time_total: null,
+		class: 'inconclusive', detail: null
+	};
+	let metrics = null;
+	let err = [];
+	let lines = split(out, '\n');
+	for (let i = 0; i < length(lines); i++) {
+		let ln = trim(lines[i]);
+		if (substr(ln, 0, 3) == 'RC:') {
+			let v = trim(substr(ln, 3));
+			if (match(v, /^[0-9]+$/) != null)
+				a.rc = int(v);
+		} else if (substr(ln, 0, 8) == 'METRICS ') {
+			metrics = trim(substr(ln, 8));
+		} else if (length(ln) > 0) {
+			push(err, ln);
+		}
+	}
+	if (length(err) > 0) {
+		a.detail = join_lines(err);
+		if (length(a.detail) > 200)
+			a.detail = substr(a.detail, 0, 200);
+	}
+	if (metrics != null) {
+		let p = split(metrics, ' ');
+		if (length(p) >= 5) {
+			a.http_code = p[0];
+			a.remote_ip = p[1];
+			a.time_connect = p[2];
+			a.time_appconnect = p[3];
+			a.time_total = p[4];
+		}
+	}
+	a.class = probe_classify(a, leg);
+	return a;
+}
+
+function probe_leg_outcome(attempts) {
+	// vote across the attempts of one leg: a unanimous class wins; a mix
+	// means a flaky line and the domain verdict inherits an inconclusive
+	// with the disagreement named (a verdict must be a snapshot, not a
+	// dice roll)
+	let classes = [];
+	for (let i = 0; i < length(attempts); i++)
+		push(classes, attempts[i].class);
+	let first = classes[0];
+	let same = true;
+	for (let i = 1; i < length(classes); i++)
+		if (classes[i] != first) {
+			same = false;
+			break;
+		}
+	if (same)
+		return { class: first, mixed: false, attempts: attempts };
+	let uniq = [];
+	for (let i = 0; i < length(classes); i++)
+		if (i == 0 || classes[i] != classes[i - 1])
+			push(uniq, classes[i]);
+	sort(uniq);
+	let names = '';
+	for (let i = 0; i < length(uniq); i++)
+		names += ((i > 0) ? ' vs ' : '') + uniq[i];
+	return { class: 'mixed', mixed: true, detail: 'attempts disagree: ' + names, attempts: attempts };
+}
+
+function probe_class_block(c) {
+	return c == 'tls_reset' || c == 'tls_drop';
+}
+
+function probe_class_nap(c) {
+	return c == 'dns_block' || c == 'tcp_unreachable';
+}
+
+function probe_verdict(p, d, route) {
+	// the spike-96 §5.2 table over the two leg outcomes (+ the route
+	// precheck): BLOCK = {tls_reset, tls_drop} (what a strategy can beat),
+	// NAP = {dns_block, tcp_unreachable} (path layer, anti-DPI is not the
+	// question). Everything else falls to inconclusive with the reason.
+	let mark = (route.state == 'unavailable') ? '; route not checked (no external-controller)' : '';
+	if (route.state == 'proxy')
+		return { verdict: 'inconclusive', reason: 'routes through proxy chain "' + route.chain + '" - anti-DPI is not on the path (desync leg skipped)' + mark };
+	if (p.mixed || (d != null && d.mixed)) {
+		let why = (p.mixed) ? p.detail : d.detail;
+		return { verdict: 'inconclusive', reason: why + mark };
+	}
+	if (d == null) {
+		// the desync leg was skipped (route no_connection): the plain leg
+		// still answers the "is this anti-DPI at all" question
+		if (probe_class_nap(p.class))
+			return { verdict: 'not_applicable', reason: 'the plain leg fails on the path layer (' + p.class + ') - not an anti-DPI question' + mark };
+		return { verdict: 'inconclusive', reason: 'desync leg skipped: ' + route.detail + mark };
+	}
+	let pc = p.class;
+	let dc = d.class;
+	if (pc == 'ok' && dc == 'ok')
+		return { verdict: 'not_needed', reason: 'both legs ok on this path - no block for the strategy to beat' + mark };
+	if (probe_class_block(pc) && dc == 'ok')
+		return { verdict: 'helps', reason: 'plain ' + pc + ', desync ok' + mark };
+	if (probe_class_block(pc) && probe_class_block(dc))
+		return { verdict: 'no_effect', reason: 'both legs fail: plain ' + pc + ', desync ' + dc + mark };
+	if (pc == 'ok' && probe_class_block(dc))
+		return { verdict: 'breaks', reason: 'plain ok but desync ' + dc + ' - the origin chokes on the desynced hello' + mark };
+	if (probe_class_nap(pc) && probe_class_nap(dc))
+		return { verdict: 'not_applicable', reason: 'path-layer failure on both legs (' + pc + ') - DNS/IP level, not anti-DPI' + mark };
+	if (probe_class_nap(pc) && dc == 'ok')
+		return { verdict: 'inconclusive', reason: 'plain fails on the path layer (' + pc + ') while the mihomo leg serves - the legs resolve differently' + mark };
+	if (pc == 'ok' && probe_class_nap(dc))
+		return { verdict: 'inconclusive', reason: 'the desync leg hit a path-layer failure (' + dc + ') the plain leg does not see' + mark };
+	if (dc == 'proxy_unavailable')
+		return { verdict: 'inconclusive', reason: 'the mihomo mixed-port refused the desync leg' + mark };
+	return { verdict: 'inconclusive', reason: 'mixed classes: plain ' + pc + ', desync ' + dc + mark };
+}
+
+function probe_worker_main(planfile) {
+	// the detached worker (`__probe-run <plan>`): sequential legs over the
+	// plan, a progressive report publish after every domain, a hard budget
+	// cap, no mutations beyond its own files under /var/run
+	let raw = readfile(planfile);
+	if (raw == null) {
+		warn('probe worker: plan file missing: ' + planfile + '\n');
+		exit(1);
+	}
+	let plan;
+	try {
+		plan = json(raw);
+	} catch (e) {
+		warn('probe worker: plan file is not valid JSON\n');
+		exit(1);
+	}
+	if (type(plan) != 'object' || type(plan.domains) != 'array' || length(plan.domains) == 0) {
+		warn('probe worker: plan carries no domains\n');
+		exit(1);
+	}
+	let pid = probe_getpid();
+	check_write(PROBE_PIDFILE, writefile(PROBE_PIDFILE, pid + '\n'));
+	if (stat(PROBE_SPAWNMARK) != null)
+		unlink(PROBE_SPAWNMARK);
+	let started = time();
+	let mm = probe_mihomo_ports();
+	let report = {
+		schema: 1,
+		state: 'running',
+		pid: pid,
+		started_at: started,
+		finished_at: null,
+		domains: plan.domains,
+		attempts: plan.attempts,
+		timeout: plan.timeout,
+		strategy_argv: (type(plan.strategy_argv) == 'array') ? plan.strategy_argv : [],
+		warnings: (type(plan.warnings) == 'array') ? plan.warnings : [],
+		results: [],
+		error: null
+	};
+	if (mm.error != null) {
+		report.state = 'error';
+		report.error = mm.error;
+		report.finished_at = time();
+		probe_write_report(report);
+		unlink(PROBE_PIDFILE);
+		exit(1);
+	}
+	probe_write_report(report);
+	for (let i = 0; i < length(plan.domains); i++) {
+		let host = plan.domains[i];
+		if (time() - started >= PROBE_BUDGET) {
+			push(report.results, {
+				domain: host, route: null, plain: null, desync: null,
+				verdict: 'inconclusive', reason: 'budget exceeded - not measured'
+			});
+			continue;
+		}
+		let res = { domain: host, route: null, plain: null, desync: null, verdict: null, reason: null };
+		res.route = probe_route_check(host, mm);
+		let skip_desync = (res.route.state == 'proxy' || res.route.state == 'no_connection');
+		let plain = [];
+		for (let t = 0; t < plan.attempts; t++) {
+			if (t > 0)
+				system('sleep ' + PROBE_ATTEMPT_PAUSE);
+			push(plain, probe_attempt_run(host, 'plain', mm.mixed, plan.timeout));
+		}
+		res.plain = probe_leg_outcome(plain);
+		if (!skip_desync) {
+			system('sleep ' + PROBE_ATTEMPT_PAUSE);
+			let dsy = [];
+			for (let t = 0; t < plan.attempts; t++) {
+				if (t > 0)
+					system('sleep ' + PROBE_ATTEMPT_PAUSE);
+				push(dsy, probe_attempt_run(host, 'desync', mm.mixed, plan.timeout));
+			}
+			res.desync = probe_leg_outcome(dsy);
+		}
+		let v = probe_verdict(res.plain, res.desync, res.route);
+		res.verdict = v.verdict;
+		res.reason = v.reason;
+		push(report.results, res);
+		report.finished_at = time();
+		probe_write_report(report);
+	}
+	report.state = 'done';
+	report.finished_at = time();
+	probe_write_report(report);
+	unlink(PROBE_PIDFILE);
+}
+
+function probe_cmd_start() {
+	let domains = [];
+	let seen = {};
+	let attempts = 2;
+	let timeout = 6;
+	for (let i = 2; i < length(ARGV); i++) {
+		let a = ARGV[i];
+		let opt = null;
+		let val = null;
+		if (a == '--domain') {
+			opt = 'domain';
+			if (++i >= length(ARGV))
+				die('probe start: --domain requires a value');
+			val = ARGV[i];
+		} else if (substr(a, 0, 9) == '--domain=') {
+			opt = 'domain';
+			val = substr(a, 9);
+		} else if (a == '--attempts') {
+			opt = 'attempts';
+			if (++i >= length(ARGV))
+				die('probe start: --attempts requires a value');
+			val = ARGV[i];
+		} else if (substr(a, 0, 10) == '--attempts=') {
+			opt = 'attempts';
+			val = substr(a, 10);
+		} else if (a == '--timeout') {
+			opt = 'timeout';
+			if (++i >= length(ARGV))
+				die('probe start: --timeout requires a value');
+			val = ARGV[i];
+		} else if (substr(a, 0, 9) == '--timeout=') {
+			opt = 'timeout';
+			val = substr(a, 9);
+		} else {
+			die('probe start: unknown option "' + a + '"');
+		}
+		if (opt == 'domain') {
+			if (seen[val] == null) {
+				seen[val] = true;
+				push(domains, val);
+			}
+		} else if (opt == 'attempts') {
+			if (match(val, /^[0-9]+$/) == null)
+				die('probe start: --attempts must be a number');
+			attempts = int(val);
+		} else {
+			if (match(val, /^[0-9]+$/) == null)
+				die('probe start: --timeout must be a number');
+			timeout = int(val);
+		}
+	}
+	if (length(domains) == 0)
+		die('probe start: at least one --domain is required');
+	if (length(domains) > PROBE_MAX_DOMAINS)
+		die('probe start: too many domains (' + length(domains) + ', max ' + PROBE_MAX_DOMAINS + ')');
+	for (let i = 0; i < length(domains); i++)
+		if (!valid_hostname(domains[i]))
+			die('probe start: "' + domains[i] + '" is not a valid DNS hostname');
+	if (attempts < 1 || attempts > PROBE_MAX_ATTEMPTS)
+		die('probe start: --attempts must be 1-' + PROBE_MAX_ATTEMPTS);
+	if (timeout < PROBE_MIN_TIMEOUT || timeout > PROBE_MAX_TIMEOUT)
+		die('probe start: --timeout must be ' + PROBE_MIN_TIMEOUT + '-' + PROBE_MAX_TIMEOUT + ' (seconds)');
+	// the desync leg needs a proxy to ride
+	let mm = probe_mihomo_ports();
+	if (mm.error != null)
+		die('probe start: ' + mm.error);
+	// the verdict is valid for THIS strategy argv (hostlist-normalized);
+	// a broken config dies right here, loudly, with the render reason
+	let strategy = apply_argv_without_hostlist(engine_argv());
+	let warnings = strategy_lint_warnings(strategy);
+	// the budget is validated BEFORE the spawn: the worst case of the
+	// whole plan (route precheck + both legs + pauses) must fit the cap
+	let worst = length(domains) * (PROBE_ROUTE_ALLOW + attempts * 2 * timeout +
+		(attempts - 1) * 2 * PROBE_ATTEMPT_PAUSE + PROBE_ATTEMPT_PAUSE);
+	if (worst > PROBE_BUDGET)
+		die('probe start: plan worst-case ' + worst + 's exceeds the ' + PROBE_BUDGET + 's budget - reduce domains, attempts or timeout');
+	if (dryrun()) {
+		print('DRYRUN: probe plan (nothing started)\n');
+		print('  domains: ' + join_lines(domains) + '\n');
+		print('  attempts: ' + attempts + ', timeout: ' + timeout + 's, worst-case budget: ' + worst + 's\n');
+		print('  mixed-port: ' + mm.mixed + ', route-check: ' + ((mm.api != null) ? 'yes (external-controller present)' : 'unavailable (no external-controller)') + '\n');
+		print('  strategy argv (' + length(strategy) + ' words, hostlist-normalized): ' + join_lines(strategy) + '\n');
+		if (length(warnings) > 0)
+			print('  warnings: ' + length(warnings) + '\n');
+		print('  worker: setsid ' + CLI_SELF + ' __probe-run ' + PROBE_PLAN + ' (report: ' + PROBE_REPORT + ')\n');
+		return;
+	}
+	// single job at a time: stale sweep first, then the explicit checks
+	system('mkdir -p ' + sh_quote(PROBE_DIR));
+	probe_cleanup_stale();
+	let slot = probe_pidfile_read();
+	if (slot > 0 && probe_worker_alive(slot))
+		die('probe: a probe is already running (pid ' + slot + ') - `probe cancel` or wait');
+	if (slot == 0 && probe_spawnmark_fresh())
+		die('probe: a probe is starting - wait a moment');
+	check_write(PROBE_SPAWNMARK, writefile(PROBE_SPAWNMARK, time() + '\n'));
+	check_write(PROBE_PLAN, writefile(PROBE_PLAN, sprintf('%J', {
+		schema: 1,
+		domains: domains,
+		attempts: attempts,
+		timeout: timeout,
+		strategy_argv: strategy,
+		warnings: warnings
+	})));
+	// a fresh stub so a report/status poll during the spawn window already
+	// sees 'running' (the worker rewrites it with its pid immediately)
+	probe_write_report({
+		schema: 1,
+		state: 'running',
+		pid: null,
+		started_at: time(),
+		finished_at: null,
+		domains: domains,
+		attempts: attempts,
+		timeout: timeout,
+		strategy_argv: strategy,
+		warnings: warnings,
+		results: [],
+		error: null
+	});
+	// detached worker (the AGENTS recipe: setsid ... </dev/null >>log 2>&1)
+	let cmdline = 'setsid ' + CLI_SELF + ' __probe-run ' + sh_quote(PROBE_PLAN) +
+		' </dev/null >>' + sh_quote(PROBE_LOG) + ' 2>&1';
+	system('sh -c ' + sh_quote(cmdline + ' &'));
+	let claimed = false;
+	for (let i = 0; i < 5; i++) {
+		system('sleep 1');
+		if (probe_pidfile_read() > 0) {
+			claimed = true;
+			break;
+		}
+	}
+	if (!claimed) {
+		// the worker never started: clear the guard, say so loudly
+		if (stat(PROBE_SPAWNMARK) != null)
+			unlink(PROBE_SPAWNMARK);
+		probe_write_report({
+			schema: 1,
+			state: 'error',
+			pid: null,
+			started_at: time(),
+			finished_at: time(),
+			domains: domains,
+			attempts: attempts,
+			timeout: timeout,
+			strategy_argv: strategy,
+			warnings: warnings,
+			results: [],
+			error: 'worker did not start (see ' + PROBE_LOG + ')'
+		});
+		die('probe: worker did not start (see ' + PROBE_LOG + ')');
+	}
+	print('probe started: ' + length(domains) + ' domain(s), ' + attempts + ' attempt(s), timeout ' + timeout + 's\n');
+	print('poll: wanguard-antidpi probe report [--json] (report: ' + PROBE_REPORT + ')\n');
+}
+
+function probe_cmd_report() {
+	let want_json = false;
+	for (let i = 2; i < length(ARGV); i++)
+		if (ARGV[i] == '--json')
+			want_json = true;
+		else
+			die('probe report: unknown option "' + ARGV[i] + '"');
+	probe_cleanup_stale();
+	let doc = probe_read_report();
+	if (doc == null)
+		doc = { schema: 1, state: 'idle' };
+	if (want_json) {
+		printf('%J\n', doc);
+		return;
+	}
+	print('probe: ' + ((type(doc.state) == 'string') ? doc.state : 'unknown'));
+	if (doc.state == 'running' && type(doc.results) == 'array')
+		print(' (' + length(doc.results) + '/' + ((type(doc.domains) == 'array') ? length(doc.domains) : '?') + ' done)');
+	if (doc.state == 'done' || doc.state == 'cancelled' || doc.state == 'error')
+		print(' (finished_at ' + ((doc.finished_at != null) ? doc.finished_at : '?') + ')');
+	print('\n');
+	if (doc.error != null)
+		print('error: ' + doc.error + '\n');
+	if (type(doc.results) == 'array')
+		for (let i = 0; i < length(doc.results); i++) {
+			let r = doc.results[i];
+			print('  ' + r.domain + ': ' + r.verdict + ' - ' + r.reason + '\n');
+		}
+	if (type(doc.strategy_argv) == 'array')
+		print('strategy argv: ' + length(doc.strategy_argv) + ' words (verdicts are valid for this argv)\n');
+	if (type(doc.warnings) == 'array' && length(doc.warnings) > 0)
+		for (let i = 0; i < length(doc.warnings); i++)
+			print('warning: ' + doc.warnings[i] + '\n');
+}
+
+function probe_cmd_cancel() {
+	probe_cleanup_stale();
+	let pid = probe_pidfile_read();
+	let doc = probe_read_report();
+	if (pid <= 0 || !probe_worker_alive(pid)) {
+		if (doc != null && doc.state == 'running') {
+			// a worker died mid-run (kill -9, crash, pid recycled):
+			// correct the report instead of leaving a forever-running
+			// state behind - and NEVER signal an unverified pid
+			doc.state = 'cancelled';
+			doc.finished_at = time();
+			probe_write_report(doc);
+			print('probe: cancelled (no live worker; the stale running report was corrected)\n');
+			return;
+		}
+		warn('probe cancel: no probe is running\n');
+		exit(1);
+	}
+	system('kill ' + pid + ' 2>/dev/null');
+	for (let i = 0; i < 3; i++) {
+		system('sleep 1');
+		if (!probe_pid_alive(pid))
+			break;
+	}
+	if (probe_pid_alive(pid)) {
+		// the engine ignores SIGTERM (AGENTS #70 memo) - the worker is
+		// plain ucode, but stay defensive: SIGKILL fallback, the in-flight
+		// curl children stay bounded by their own --max-time
+		system('kill -9 ' + pid + ' 2>/dev/null');
+		system('sleep 1');
+	}
+	if (doc != null && doc.state == 'running') {
+		doc.state = 'cancelled';
+		doc.finished_at = time();
+		probe_write_report(doc);
+	}
+	if (stat(PROBE_PIDFILE) != null)
+		unlink(PROBE_PIDFILE);
+	print('probe: cancelled (pid ' + pid + ')\n');
+}
+
+function cmd_probe() {
+	let sub = (length(ARGV) > 1) ? ARGV[1] : '';
+	if (sub == 'start')
+		return probe_cmd_start();
+	if (sub == 'report')
+		return probe_cmd_report();
+	if (sub == 'cancel')
+		return probe_cmd_cancel();
+	warn('usage: wanguard-antidpi probe start --domain D [--domain D...] [--attempts N] [--timeout S] | probe report [--json] | probe cancel\n');
+	exit(2);
+}
+
+function status_probe_strategy_argv() {
+	// the current strategy argv, hostlist-normalized, probed in a CHILD:
+	// die() inside the render must not kill the status tick (the
+	// apply_check_run convention). null = the render failed.
+	let fp = popen(CLI_SELF + ' engine-cmdline 2>/dev/null', 'r');
+	if (fp == null)
+		return null;
+	let out = fp.read('all');
+	let rc = fp.close();
+	if (rc != 0)
+		return null;
+	let argv = [];
+	let lines = split(out, '\n');
+	for (let i = 0; i < length(lines); i++) {
+		let ln = trim(lines[i]);
+		if (ln == '' || ln == ENGINE)
+			continue;
+		if (substr(ln, 0, 11) == '--hostlist=')
+			continue;
+		push(argv, ln);
+	}
+	return argv;
+}
+
+function probe_slot_busy() {
+	// true when a probe worker owns the slot (verified live pid) or a
+	// spawn is in flight (fresh spawn mark, pidfile not yet written)
+	let pid = probe_pidfile_read();
+	if (pid > 0)
+		return probe_worker_alive(pid);
+	return probe_spawnmark_fresh();
+}
+
+function status_probe_info() {
+	// the additive status key (#129): state + verdicts + tested_at +
+	// strategy_current. The report lives on tmpfs: no file = idle (a
+	// reboot also means "not tested"), which is a normal value, not a
+	// degradation - only an UNREADABLE file degrades.
+	let st = stat(PROBE_REPORT);
+	if (st == null)
+		return { state: 'idle', tested_at: null, verdicts: null, progress: null, strategy_current: null };
+	let doc = probe_read_report();
+	if (doc == null)
+		return { state: 'unknown', tested_at: null, verdicts: null, progress: null, strategy_current: null, degraded: 'report unreadable' };
+	let out = {
+		state: (type(doc.state) == 'string') ? doc.state : 'unknown',
+		tested_at: (doc.state == 'done') ? doc.finished_at : doc.started_at,
+		verdicts: null,
+		progress: null,
+		strategy_current: null
+	};
+	if (out.state == 'running' && !probe_slot_busy()) {
+		// a worker died hard behind the running report: correct the VIEW
+		// without writing (the status surface stays read-only; the next
+		// probe report/cancel/start persists the correction)
+		out.state = 'interrupted';
+	}
+	let results = (type(doc.results) == 'array') ? doc.results : [];
+	if (length(results) > 0) {
+		let v = [];
+		for (let i = 0; i < length(results); i++)
+			if (type(results[i]) == 'object' && type(results[i].domain) == 'string')
+				push(v, { domain: results[i].domain, verdict: results[i].verdict });
+		out.verdicts = v;
+	}
+	if (out.state == 'running')
+		out.progress = { done: length(results), total: (type(doc.domains) == 'array') ? length(doc.domains) : null };
+	if (type(doc.strategy_argv) == 'array') {
+		let cur = status_probe_strategy_argv();
+		if (cur != null)
+			out.strategy_current = apply_argv_equal(cur, doc.strategy_argv);
+	}
+	return out;
+}
+
 function cmd_status() {
 	let want_json = false;
 	for (let i = 1; i < length(ARGV); i++)
@@ -2629,6 +3710,9 @@ function cmd_status() {
 	let en = status_engine_info();
 	if (degraded.engine == null && en.version == null)
 		degraded.engine = 'engine version probe failed';
+	let pr = status_probe_info();
+	if (pr.degraded != null)
+		degraded.probe = pr.degraded;
 
 	let s = {
 		service: status_service_info(),
@@ -2649,6 +3733,7 @@ function cmd_status() {
 		mihomo: m,
 		pending: { count: p.count, sections: p.sections },
 		events: ev.lines,
+		probe: pr,
 		degraded: degraded
 	};
 
@@ -2700,6 +3785,23 @@ function cmd_status() {
 		', mark ' + m.state)) + '\n');
 	print('pending: ' + ((p.count != null) ? (p.count + ' staged change(s)') : 'unknown') + '\n');
 	print('events: ' + (ev.available ? (length(ev.lines) + ' line(s)') : 'unavailable') + '\n');
+	// probe line (#129): idle until a report exists, then the verdict
+	// summary and whether the tested argv is still the current one
+	let pline = 'probe: ' + pr.state;
+	if (pr.state == 'running' && pr.progress != null)
+		pline += ' (' + pr.progress.done + '/' + ((pr.progress.total != null) ? pr.progress.total : '?') + ')';
+	if (pr.verdicts != null) {
+		let helps = 0;
+		for (let i = 0; i < length(pr.verdicts); i++)
+			if (pr.verdicts[i].verdict == 'helps')
+				helps++;
+		pline += ' (helps ' + helps + '/' + length(pr.verdicts) + ')';
+	}
+	if (pr.strategy_current == false)
+		pline += ', STALE strategy (re-run the probe after the strategy change)';
+	else if (pr.strategy_current == true)
+		pline += ', strategy current';
+	print(pline + '\n');
 	if (length(keys(degraded)) > 0)
 		print('degraded: ' + join_lines(keys(degraded)) + '\n');
 }
@@ -2750,23 +3852,6 @@ function apply_running_argv() {
 	for (let i = 1; i < length(argv); i++)
 		push(r, argv[i]);
 	return r;
-}
-
-function apply_argv_without_hostlist(a) {
-	let r = [];
-	for (let i = 0; i < length(a); i++)
-		if (substr(a[i], 0, 11) != '--hostlist=')
-			push(r, a[i]);
-	return r;
-}
-
-function apply_argv_equal(a, b) {
-	if (length(a) != length(b))
-		return false;
-	for (let i = 0; i < length(a); i++)
-		if (a[i] != b[i])
-			return false;
-	return true;
 }
 
 function apply_hostlist_wouldbe() {
@@ -2858,40 +3943,6 @@ function engine_preflight_run(words) {
 			detail = null;
 	}
 	return { rc: rc, detail: detail };
-}
-
-function strategy_lint_warnings(words) {
-	// structural lint (issue #126): a `--lua-desync=` word that has no
-	// `--payload=` BEFORE it in the same profile block (blocks split on
-	// --new; the engine contract binds a lua function to the packet type
-	// payload-declared earlier in its block) never receives packets - the
-	// engine starts it INERT (CPU 0%, traffic unchanged; no error is
-	// produced). --intercept=0 cannot see this (probe P-L: rc 0), so the
-	// lint stays a warn, never a die: the argv is legal syntax, just
-	// useless as written.
-	let warns = [];
-	let starved = [];
-	let fed = false;
-	let block = 1;
-	for (let i = 0; i < length(words); i++) {
-		if (words[i] == '--new') {
-			for (let j = 0; j < length(starved); j++)
-				push(warns, 'block ' + block + ': ' + starved[j] +
-					' has no --payload= before it in the block - the engine starts the function inert');
-			starved = [];
-			fed = false;
-			block++;
-			continue;
-		}
-		if (substr(words[i], 0, 10) == '--payload=')
-			fed = true;
-		else if (!fed && substr(words[i], 0, 13) == '--lua-desync=')
-			push(starved, words[i]);
-	}
-	for (let j = 0; j < length(starved); j++)
-		push(warns, 'block ' + block + ': ' + starved[j] +
-			' has no --payload= before it in the block - the engine starts the function inert');
-	return warns;
 }
 
 function apply_check_run(want_json) {
@@ -3291,11 +4342,29 @@ case 'presets':
 	cmd_presets();
 	break;
 
+case 'explain':
+	cmd_explain();
+	break;
+
+case 'probe':
+	cmd_probe();
+	break;
+
+// hidden: the detached effectiveness-probe worker (#129) - spawned by
+// `probe start`, never called by hand
+case '__probe-run':
+	if (length(ARGV) < 2) {
+		warn('__probe-run: plan file argument required\n');
+		exit(2);
+	}
+	probe_worker_main(ARGV[1]);
+	break;
+
 case 'status':
 	cmd_status();
 	break;
 
 default:
-	warn('usage: wanguard-antidpi [version|engine-version|engine-cmdline|nft-render|nft-apply|nft-flush|mark-install|mark-ensure|mark-remove|mark-status|tunnel-update|tunnel-status|cron-install|cron-remove|whitelist-refresh|whitelist-reload|whitelist-status|apply [--check]|status [--json]|presets [--json]|events [--filter=F] [--tail=N]]\n');
+	warn('usage: wanguard-antidpi [version|engine-version|engine-cmdline|nft-render|nft-apply|nft-flush|mark-install|mark-ensure|mark-remove|mark-status|tunnel-update|tunnel-status|cron-install|cron-remove|whitelist-refresh|whitelist-reload|whitelist-status|apply [--check]|status [--json]|presets [--json]|events [--filter=F] [--tail=N]|explain <host> [--json]|probe start --domain D [--domain D...] [--attempts N] [--timeout S]|probe report [--json]|probe cancel]\n');
 	exit(2);
 }

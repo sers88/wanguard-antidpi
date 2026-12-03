@@ -338,6 +338,26 @@ jobs:
             openwrt/rootfs:x86_64-25.12.6 \
             sh /tests/test-events.sh
 
+  probe-test:
+    name: Matrix - effectiveness probe (OpenWrt container, NET_ADMIN)
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: out
+
+      - name: Probe matrix in OpenWrt container (stub curl matrix + lifecycle + live mihomo/TLS-sink plumbing)
+        run: |
+          docker run --rm --cap-add NET_ADMIN \
+            -v "$PWD/out:/out:ro" \
+            -v "$PWD/tests:/tests:ro" \
+            openwrt/rootfs:x86_64-25.12.6 \
+            sh /tests/test-probe.sh
+
   luci-test:
     name: Matrix - luci menu + ACL (OpenWrt container)
     needs: build
@@ -379,7 +399,7 @@ jobs:
   # ---- Tag pushes only - dispatch runs validate without publishing.
   publish:
     name: Sign index, publish feed branch (gated by the matrix)
-    needs: [build, smoke-test, mark-test, nft-test, forward-test, tunnel-test, status-test, apply-test, profiles-test, policies-test, events-test, luci-test, view-test]
+    needs: [build, smoke-test, mark-test, nft-test, forward-test, tunnel-test, status-test, apply-test, profiles-test, policies-test, events-test, probe-test, luci-test, view-test]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:

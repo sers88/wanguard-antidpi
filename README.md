@@ -249,7 +249,7 @@ from a production router.
 | Path | What |
 |---|---|
 | `/usr/bin/nfqws2` | static desync engine from the pinned upstream zapret2 release (shipped unmodified) |
-| `/usr/bin/wanguard-antidpi` | control CLI (**ucode**, `router/wanguard-antidpi.uc`): version, engine command line, nft render/apply/flush, mihomo mark install/remove/status, tunnel resolver updater (`tunnel-update`/`tunnel-status`) and its cron schedule (`cron-install`/`cron-remove`), whitelist render/reload/status, `apply [--check]` (idempotent orchestration for the LuCI page), `status [--json]` (read-only state surface) and `events [--filter=F] [--tail=N]` (read-only syslog tail for the Tests & Logs tab: filter = engine\|nfqws2\|antidpi\|mihomo, tail clamped to [1, 200] - filtering and the bound run on the router); all state-changing commands are DRYRUN-aware |
+| `/usr/bin/wanguard-antidpi` | control CLI (**ucode**, `router/wanguard-antidpi.uc`): version, engine command line, nft render/apply/flush, mihomo mark install/remove/status, tunnel resolver updater (`tunnel-update`/`tunnel-status`) and its cron schedule (`cron-install`/`cron-remove`), whitelist render/reload/status, `apply [--check]` (idempotent orchestration for the LuCI page), `status [--json]` (read-only state surface), `events [--filter=F] [--tail=N]` (read-only syslog tail for the Tests & Logs tab: filter = engine\|nfqws2\|antidpi\|mihomo, tail clamped to [1, 200] - filtering and the bound run on the router), `explain <host>` (desync coverage precheck) and the `probe` job family (`start`/`report`/`cancel` - the effectiveness probe, issue #129); all state-changing commands are DRYRUN-aware |
 | `/usr/share/wanguard-antidpi/lua/zapret-lib.lua.gz` | upstream lua library (gzipped lua is supported natively by nfqws2) |
 | `/usr/share/wanguard-antidpi/lua/zapret-antidpi.lua.gz` | upstream desync strategy functions |
 | `/usr/share/wanguard-antidpi/wanguard-antidpi.nft` | scope table template (`@QNUM@`, `@FWMARK@`, `@PROXY_ELEMENTS@` rendered from the config by `nft-render`; includes the pre-CR conntrack notrack for engine packets, #68) |
@@ -592,7 +592,8 @@ Rules of the road:
   touching live state.
 - **status surface (issue #76)**: `wanguard-antidpi status [--json]` - the
   whole read-only state (service / engine / nft counters / tunnel entries /
-  whitelist / mihomo mark / pending UCI delta / syslog tail) in ONE call for
+  whitelist / mihomo mark / pending UCI delta / syslog tail / probe
+  summary) in ONE call for
   the LuCI page. `--json` emits a single JSON document with stable keys;
   every unavailable surface degrades explicitly (null data + an entry in
   the `degraded` map) instead of failing - the page renders its
@@ -633,6 +634,50 @@ Rules of the road:
   50). Filtering and the bound run on the router - the browser never
   pulls the raw ring buffer. Degraded (`available=false`) when no syslogd
   is running.
+- **coverage precheck (issue #129)**: `wanguard-antidpi explain <host>
+  [--json]` - is this host under desync ON THE ROUTER PATH, and through
+  which block? A pure function of the rendered config: policy blocks are
+  walked in render order (first match; a `device_group`-scoped policy
+  never matches router-origin traffic and falls through, which the
+  answer states), then the whitelist suffix set, then the blanket
+  catch-all. A bare IPv4 gets its own answer (no SNI - hostlist scoping
+  cannot match it; an unscoped catch-all still desyncs it). Instant,
+  zero mutations; a broken config answers with a "does not render"
+  note instead of dying.
+- **effectiveness probe (issue #129)**: `wanguard-antidpi probe start
+  --domain D [--domain D...] [--attempts N] [--timeout S]`, `probe report
+  [--json]`, `probe cancel` - an honest A/B of whether the CURRENT
+  strategy helps a domain, with zero mutations: `plain` = curl from the
+  router (unmarked, never reaches the queue) vs `desync` = the same curl
+  through the mihomo mixed-port (the real LAN path: mihomo -> DIRECT ->
+  routing-mark -> queue). One TLS stack on both legs (DPI can be
+  fingerprint selective - the mihomo delay API is deliberately not
+  used). The measurement runs as a DETACHED worker (a LuCI rpc call is
+  cut at ~20 s): start validates the plan and returns, report polls the
+  tmpfs JSON (`/var/run/wanguard-antidpi/probe.json` - a reboot means
+  "not tested"), cancel kills the worker and marks the report
+  cancelled. One job at a time (pidfile + spawn guard, stale entries
+  swept automatically). Boundaries: <= 5 user-specified domains,
+  1-3 attempts (default 2), 3-10 s per attempt (default 6), worst-case
+  budget <= 120 s, strictly sequential. Every attempt classifies by the
+  curl exit code and timings only (error strings are build-dependent):
+  `ok`, `tls_reset`, `tls_drop` (hang or post-handshake stall),
+  `tcp_unreachable` (SYN dropped - the IP-block class), `dns_block`
+  (resolved to 0.0.0.0/:: or no answer), `tcp_refused`, `tls_cert`,
+  `proxy_unavailable`, `inconclusive`. Every domain gets a verdict from
+  the A/B table: `helps` (plain blocked, desync ok) / `no_effect` /
+  `breaks` / `not_needed` / `not_applicable` (DNS- or IP-layer on both
+  legs - not an anti-DPI question) / `inconclusive` (with the reason:
+  attempt disagreement, proxied route, dead mihomo leg...). A route
+  precheck (held CONNECT through the mixed-port + `GET /connections`,
+  spike-96 P-C) marks domains that leave through a proxy (anti-DPI is
+  not on the path; the desync leg is skipped) or fail at the mihomo leg.
+  The report carries the strategy argv WITHOUT the `--hostlist` words -
+  a verdict is valid only for that argv; `status --json` mirrors it in
+  the small additive `probe` key (state, verdicts, tested_at,
+  `strategy_current` - false after any strategy edit until the probe
+  runs again). The engine is never restarted, UCI and nft are never
+  touched. DRYRUN prints the plan and spawns nothing.
 - **engine debug logging**: `uci set wanguard-antidpi.engine.debug='1'; uci
   commit wanguard-antidpi; /etc/init.d/wanguard-antidpi restart` - nfqws2
   then runs with `--debug=1` and logs per-packet verdicts to syslog
@@ -752,6 +797,7 @@ needs every matrix job green:
 | Graceful no-op | across the matrix | empty strategy + 6-word `engine-cmdline` golden (smoke), marked traffic flows with the engine down (`test-nft.sh` BYPASS), graceful no-mihomo-config paths (`test-mark.sh`, smoke) |
 | LuCI menu + ACL | `tests/test-luci.sh` | both packages install (luci-base dependency resolves), dispatcher fidelity guard, parent-node golden guard (fixture) + child completeness, sort-order (winning + losing name), merged/standalone/read-only/acl-negative trees, byte-identical-parent deviation proof, the live install matrix - antidpi-only (one real tab) / both (real node wins the placeholder) / wanguard-only (stub tab, page files gone after `apk del`), `apk del` removes the tab only |
 | LuCI views | `tests/luci/run-tests.js` (node) | the real view + core evaluated with stubbed LuCI globals: every sub-tab covered (overview cards + apply pipeline, domain lists, tunnel, profiles, policies, tests & logs), staging never happens on invalid input, honest badges (restart vs reload vs metadata-only), poll ticks never rebuild editor tabs, degraded surfaces stay alive |
+| Effectiveness probe | `tests/test-probe.sh` | the probe CLI end to end (issue #129): the explain coverage matrix (blanket/strategy/whitelist/policies/device-group/broken render), plan boundaries + budget refusal, DRYRUN without side effects, the full classification and verdict matrix on a PATH-stub curl (including attempt disagreement), the job lifecycle (start / double-start refusal / cancel / crash-corrected to interrupted), the additive `status.probe` key (idle, verdicts, `strategy_current` flip, degradation), and the live plumbing: real pinned mihomo + local TLS sink -> both legs ok = `not_needed`, route states direct/proxy/no_connection, the queue counter ticks on the mihomo leg and stays flat on a plain curl, engine pid and UCI untouched |
 
 Known limitation: live NFQUEUE scenarios (real packets processed through the
 queue) cannot run in a container whose host kernel lacks queue support - on
@@ -759,8 +805,9 @@ such hosts the matrix stays structural (`NFT-LIVE-SKIP` /
 `TUNNEL-LIVE-SKIP`) and those cases are covered by router acceptance.
 
 CI pipeline (`feed.yml`): `build` (one tag = both packages, guard asserted) ->
-matrix (`smoke-test`, `mark-test`, `nft-test`, `tunnel-test`, `status-test`,
-`apply-test`, `luci-test`, `view-test` in parallel) -> `publish` (sign the
+matrix (`smoke-test`, `mark-test`, `nft-test`, `forward-test`, `tunnel-test`,
+`status-test`, `apply-test`, `profiles-test`, `policies-test`, `events-test`,
+`probe-test`, `luci-test`, `view-test` in parallel) -> `publish` (sign the
 index, push the `feed` branch; tag pushes only) -> `feed-test` (install from
 the live feed as the final canary; cannot precede publication by definition -
 the matrix already install-tested the same artifact before it was published).

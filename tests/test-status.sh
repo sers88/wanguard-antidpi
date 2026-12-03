@@ -31,6 +31,8 @@
 #   [7] engine-cmdline byte-parity guard over the refactored argv builder
 #       (default 6-word golden + ipset emission on a populated set)
 #   [8] live engine: pid/uptime/running_argv captured (NFQUEUE hosts only)
+#   [9] probe key (issue #129): idle / done + verdicts + strategy_current /
+#       interrupted (dead worker) / unreadable report degradation
 set -eu
 
 CLI=/usr/bin/wanguard-antidpi
@@ -341,6 +343,49 @@ jp_str 's.engine.running_argv[0]' | grep -q nfqws2 || fail "running argv must st
 kill "$EPID" 2>/dev/null
 for i in 1 2 3 4 5; do kill -0 "$EPID" 2>/dev/null || break; sleep 1; done
 echo "ENGINE-OK (pid, uptime, running argv)"
+
+# ---- [9] probe key (issue #129) ----
+echo "== [9] probe key"
+cp /tmp/conf.default "$CONF"
+# idle: no report on tmpfs
+grab
+[ "$(jp_str 's.probe.state')" = "idle" ] || fail "expected probe.state idle without a report"
+[ "$(jp 's.probe.tested_at')" = "null" ] || fail "expected tested_at null"
+[ "$(jp 's.probe.verdicts')" = "null" ] || fail "expected verdicts null"
+[ "$(jp 's.probe.strategy_current')" = "null" ] || fail "expected strategy_current null"
+# a done report with a stale strategy argv -> strategy_current false
+mkdir -p /var/run/wanguard-antidpi
+printf '%s\n' '{"schema":1,"state":"done","pid":99,"started_at":1700000000,"finished_at":1700000042,"domains":["x.example"],"attempts":1,"timeout":6,"strategy_argv":["--filter-tcp=443"],"warnings":[],"results":[{"domain":"x.example","route":null,"plain":null,"desync":null,"verdict":"helps","reason":"stub"}],"error":null}' \
+	> /var/run/wanguard-antidpi/probe.json
+grab
+[ "$(jp_str 's.probe.state')" = "done" ] || fail "expected probe.state done"
+[ "$(jp_str 's.probe.verdicts[0].domain')" = "x.example" ] || fail "verdicts must mirror the report"
+[ "$(jp_str 's.probe.verdicts[0].verdict')" = "helps" ] || fail "verdicts must mirror the report"
+[ "$(jp 's.probe.tested_at')" = "1700000042" ] || fail "tested_at must carry finished_at"
+[ "$(jp 's.probe.strategy_current')" = "false" ] || fail "a foreign strategy argv must read strategy_current false"
+# the same argv as the current render -> strategy_current true
+printf '%s\n' '{"schema":1,"state":"done","pid":99,"started_at":1700000000,"finished_at":1700000042,"domains":["x.example"],"attempts":1,"timeout":6,"strategy_argv":["--qnum=300","--fwmark=0x40000000","--user=daemon","--lua-init=@/usr/share/wanguard-antidpi/lua/zapret-lib.lua.gz","--lua-init=@/usr/share/wanguard-antidpi/lua/zapret-antidpi.lua.gz"],"warnings":[],"results":[],"error":null}' \
+	> /var/run/wanguard-antidpi/probe.json
+grab
+[ "$(jp 's.probe.strategy_current')" = "true" ] || fail "the matching strategy argv must read strategy_current true"
+# running with a live pid -> progress; dead pid -> corrected to interrupted
+printf '%s\n' '{"schema":1,"state":"running","pid":99,"started_at":1700000000,"finished_at":null,"domains":["x.example","y.example"],"attempts":1,"timeout":6,"strategy_argv":[],"warnings":[],"results":[],"error":null}' \
+	> /var/run/wanguard-antidpi/probe.json
+true & DEADPID=$!
+wait $DEADPID 2>/dev/null || :
+echo "$DEADPID" > /var/run/wanguard-antidpi/probe.pid
+grab
+[ "$(jp_str 's.probe.state')" = "interrupted" ] || fail "a dead worker must read interrupted, got $(jp_str 's.probe.state')"
+# an unreadable report degrades, never dies
+printf 'not-json-at-all' > /var/run/wanguard-antidpi/probe.json
+grab
+[ "$(jp_str 's.probe.state')" = "unknown" ] || fail "an unreadable report must read unknown"
+jp 's.probe.degraded' | grep -q "unreadable" || fail "the unreadable report must degrade explicitly"
+jp 's.degraded' | grep -q probe || fail "the degraded map must mention probe"
+rm -rf /var/run/wanguard-antidpi
+grab
+[ "$(jp_str 's.probe.state')" = "idle" ] || fail "removing the report returns the key to idle"
+echo "PROBE-KEY-OK (idle/done/verdicts/strategy_current/interrupted/degraded)"
 
 # ---- cleanup ----
 "$CLI" nft-flush >/dev/null
