@@ -794,8 +794,25 @@ function probeTick(force) {
 function probeRenderProbeCard() {
 	if (state.tests.probeHost == null)
 		return;
+	/* a detached holder eats the re-render silently (the clicks land on
+	 * a live button but the card goes nowhere) - rebuild the tab instead */
+	if (probeHostDetached()) {
+		if (state.activeTab == 'tests' && !state.busy)
+			renderTests();
+		return;
+	}
 	state.tests.probeHost.innerHTML = '';
 	state.tests.probeHost.appendChild(testsProbeCard(null));
+}
+
+function probeHostDetached() {
+	var h = state.tests.probeHost;
+	if (h == null)
+		return true;
+	/* the real DOM connectivity flag; harness nodes do not carry it */
+	if (typeof h.isConnected != 'undefined')
+		return !h.isConnected;
+	return false;
 }
 
 /* the local report copy can be stale or missing when a job ENDED outside
@@ -923,8 +940,12 @@ function probeLastDomains() {
  * the 2 s fast poll, the results table grows as domains complete. */
 function testsProbeCard(loadError) {
 	var ps = state.tests.probe;
+	/* the title carries the UI build marker: a stale browser cache of
+	 * this resource (the LuCI loader versions it with the GLOBAL luci
+	 * version, not per package) reads as "the button does nothing" -
+	 * hover the heading to see which build the browser actually runs */
 	var card = E('div', { 'class': 'wg-ad-panel' }, [
-		E('h3', {}, [ _('Check a domain') ])
+		E('h3', { 'title': 'check-card ui/11' }, [ _('Check a domain') ])
 	]);
 	if (loadError != null) {
 		card.appendChild(E('div', { 'class': 'alert-message warning' }, [
@@ -1096,13 +1117,31 @@ function testsProbeCard(loadError) {
 			? E('button', {
 				'class': 'btn cbi-button cbi-button-action',
 				'click': ui.createHandlerFn(null, function() {
-					testsProbeStart();
+					/* a silent throw here reads as "the button does
+					 * nothing" - surface it instead */
+					try {
+						testsProbeStart();
+					}
+					catch (e) {
+						state.tests.probe.error = 'start failed: ' +
+							((e && e.message) ? e.message : String(e));
+						probeRenderProbeCard();
+					}
 				}),
 				'disabled': ps.startBusy ? '' : null
 			}, [ _('Start check') ])
 			: E('button', {
 				'class': 'btn cbi-button',
-				'click': ui.createHandlerFn(null, testsProbeCancel),
+				'click': ui.createHandlerFn(null, function() {
+					try {
+						testsProbeCancel();
+					}
+					catch (e) {
+						state.tests.probe.error = 'cancel failed: ' +
+							((e && e.message) ? e.message : String(e));
+						probeRenderProbeCard();
+					}
+				}),
 				'disabled': ps.startBusy ? '' : null
 			}, [ _('Cancel check') ])
 	]));
