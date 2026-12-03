@@ -29,6 +29,7 @@
 'require rpc';
 'require uci';
 'require ui';
+'require poll';
 
 var callCli = rpc.declare({
 	object: 'file',
@@ -137,7 +138,19 @@ var state = {
 		logError: null,   /* rpc/exec failure of the last log fetch */
 		logFilter: 'engine',
 		logLines: null,   /* last fetched snapshot (array of lines) or null = never fetched */
-		logAvail: null    /* last snapshot's availability (logread present) */
+		logAvail: null,   /* last snapshot's availability (logread present) */
+		probe: {          /* domain check card (#130): the UI over the probe job */
+			domain: '',     /* the input text */
+			attempts: '',   /* advanced: '' = the CLI default (2) */
+			timeout: '',    /* advanced: '' = the CLI default (6) */
+			advancedOpen: false,
+			error: null,    /* inline start/cancel failure (the CLI's own reason) */
+			startBusy: false, /* a Start/Cancel rpc is in flight */
+			report: null,   /* the full probe report doc (probe report --json) */
+			reportError: null, /* rpc/parse failure of the last report fetch */
+			syncedAt: null  /* the tested_at of the last report sync (one fetch per finished run) */
+		},
+		probeHost: null   /* the probe card holder - patched by the fast poll */
 	},
 	prevCounters: null, /* the counters snapshot of the previous tick (#88 deltas) */
 	busy: false
@@ -444,6 +457,14 @@ function updateChips() {
 	node.appendChild(chipEl(processingChip()));
 	node.appendChild(chipEl(scopeChip()));
 	node.appendChild(chipEl(pendingChip()));
+	/* the live-argv structural lint (#130): the warnings the engine runs
+	 * with RIGHT NOW - null (engine stopped) hides the chip, an empty
+	 * array means the live strategy is clean */
+	var sw = state.status.strategy_warnings;
+	if (sw != null && sw.length)
+		node.appendChild(chipEl({ cls: 'wg-ad-chip-warn',
+			label: _('Strategy warnings: %d').format(sw.length),
+			title: sw.join('\n') }));
 	node.appendChild(degradedLine());
 }
 
@@ -639,6 +660,466 @@ function buildTunnelCard() {
 	return card;
 }
 
+/* ---------- effectiveness probe UI (issue #130, over the #129 CLI) ---------- */
+
+/* the probe key of the status document drives the passive surfaces (the
+ * Strategy effectiveness row, the running detection). An OLD CLI (no
+ * probe key) is an honest degradation, not an error. */
+function probeSurface() {
+	var p = (state.status != null) ? state.status.probe : null;
+	if (p == null)
+		return { avail: false, doc: null };
+	return { avail: true, doc: p };
+}
+
+function probeRunning() {
+	var d = probeSurface().doc;
+	if (d != null && d.state == 'running')
+		return true;
+	/* the report fetched by the fast poll is fresher than the 10 s
+	 * status document (the spawn stub says running long before the
+	 * next status tick sees it) */
+	var rep = state.tests.probe.report;
+	return (rep != null && rep.state == 'running');
+}
+
+function probeTimeLabel(ts) {
+	try {
+		return new Date(ts * 1000).toLocaleString();
+	}
+	catch (e) { return String(ts); }
+}
+
+/* the Strategy effectiveness row: the honest states of the issue (not
+ * tested / helps on N of M / not tested for the current strategy / not
+ * testable on this device: reason) plus the live running/interrupted/
+ * cancelled states of the job. */
+function probeEffectiveness() {
+	var s = probeSurface();
+	if (!s.avail)
+		return { ok: null, detail: _('The installed wanguard-antidpi predates the probe - update the package') };
+	var d = s.doc;
+	if (d.state == 'running') {
+		var p = d.progress || {};
+		return { ok: null, detail: _('Check running: %s of %s done')
+			.format(String(p.done != null ? p.done : 0), String(p.total != null ? p.total : '?')) };
+	}
+	if (d.state == 'error')
+		return { ok: false, detail: _('Not testable on this device: %s')
+			.format(d.error || _('unknown reason')) };
+	if (d.state == 'interrupted')
+		return { ok: null, detail: _('The last check was interrupted - re-run it') };
+	if (d.state == 'cancelled')
+		return { ok: null, detail: _('The last check was cancelled before completion') };
+	if (d.state == 'done' && d.verdicts != null && d.verdicts.length) {
+		var helps = 0;
+		d.verdicts.forEach(function(v) { if (v.verdict == 'helps') helps++; });
+		if (d.strategy_current === false)
+			return { ok: null, detail: _('Not tested for the current strategy - the strategy changed after this check') };
+		var base = _('Helps on %d of %d domains').format(helps, d.verdicts.length);
+		var when = (d.tested_at != null) ? _(' (checked %s)').format(probeTimeLabel(d.tested_at)) : '';
+		if (d.strategy_current === true)
+			return { ok: (helps > 0), detail: base + when };
+		return { ok: null, detail: base + _(' (the current strategy could not be compared - the render failed)') };
+	}
+	return { ok: null, detail: _('Not tested - run a domain check (Tests & Logs)') };
+}
+
+/* the fast poll: the tmpfs report is a cheap read (no log tail, no
+ * render), so the progress may poll it every 2 s - but ONLY while a job
+ * runs and the Tests tab is open (the page contract: heavy things stay
+ * behind buttons; the 10 s status tick stays the only status call). */
+var probePollCb = null;
+
+function probePollStart() {
+	if (probePollCb != null)
+		return;
+	probePollCb = function() { return probeTick(); };
+	poll.add(probePollCb, 2);
+}
+
+function probePollStop() {
+	if (probePollCb == null)
+		return;
+	try { poll.remove(probePollCb); } catch (e) {}
+	probePollCb = null;
+}
+
+function probeTick(force) {
+	if (state.activeTab != 'tests' || state.busy) {
+		/* the user left the tab (or a Discard/Apply is in flight):
+		 * the entry removes itself - the next Tests render restarts it */
+		probePollStop();
+		return;
+	}
+	/* force = right after a start/cancel rpc: the 10 s status document
+	 * and the local report copy are both stale there, so the gate would
+	 * drop the very tick that must fetch the fresh tmpfs state */
+	if (!force && !probeRunning()) {
+		probePollStop();
+		return;
+	}
+	return callCli(CLI, [ 'probe', 'report', '--json' ]).then(function(res) {
+		var doc = null;
+		if (res && typeof res.stdout == 'string' && res.stdout.length) {
+			try { doc = JSON.parse(res.stdout); } catch (e) {}
+		}
+		state.tests.probe.report = doc;
+		state.tests.probe.reportError = (doc != null) ? null : _('The probe report is unreadable');
+		if (doc == null || doc.state != 'running') {
+			/* the job ended: one fresh status tick updates the Strategy
+			 * effectiveness row; the card re-renders with the triage
+			 * actions and the poll entry removes itself */
+			probePollStop();
+			return refresh().then(function() {
+				if (state.activeTab == 'tests' && !state.busy)
+					renderTests();
+				else
+					update();
+			});
+		}
+		probeRenderProbeCard();
+	}).catch(function() {
+		state.tests.probe.reportError = _('The probe report fetch failed');
+		probeRenderProbeCard();
+	});
+}
+
+function probeRenderProbeCard() {
+	if (state.tests.probeHost == null)
+		return;
+	state.tests.probeHost.innerHTML = '';
+	state.tests.probeHost.appendChild(testsProbeCard(null));
+}
+
+/* the local report copy can be stale or missing when a job ENDED outside
+ * the fast poll window (started from the CLI, or the tab was closed mid-
+ * run): one cheap tmpfs fetch per finished run syncs the full document
+ * (the status doc carries only the domain+verdict summary). The syncedAt
+ * marker keeps it a single fetch, not one per render. */
+function probeSyncReport() {
+	var d = probeSurface().doc;
+	var ps = state.tests.probe;
+	if (d == null || d.state == 'idle' || d.state == 'running')
+		return;
+	if (ps.syncedAt == d.tested_at)
+		return;
+	ps.syncedAt = d.tested_at;
+	callCli(CLI, [ 'probe', 'report', '--json' ]).then(function(res) {
+		var doc = null;
+		if (res && typeof res.stdout == 'string' && res.stdout.length) {
+			try { doc = JSON.parse(res.stdout); } catch (e) {}
+		}
+		if (doc != null) {
+			ps.report = doc;
+			ps.reportError = null;
+		}
+		probeRenderProbeCard();
+	}).catch(function() { /* the status summary fallback stays */ });
+}
+
+/* the datalist source: the user's own lists (the legacy whitelist + every
+ * domainlist section), syntactically valid domains only */
+function probeSuggestionDomains() {
+	var seen = {}, out = [];
+	var m = domainsModel();
+	[ m.legacy ].concat(m.lists).forEach(function(l) {
+		(l.domains || []).forEach(function(d) {
+			if (!seen[d] && domainIsValid(d)) {
+				seen[d] = 1;
+				out.push(d);
+			}
+		});
+	});
+	return out;
+}
+
+function probeVerdictLabel(v) {
+	switch (v) {
+		case 'helps': return _('helps');
+		case 'no_effect': return _('no effect');
+		case 'breaks': return _('breaks');
+		case 'not_needed': return _('not needed');
+		case 'not_applicable': return _('not applicable');
+		case 'inconclusive': return _('inconclusive');
+	}
+	return v || '?';
+}
+
+function probeVerdictChipCls(v) {
+	if (v == 'helps')
+		return 'wg-ad-chip-ok';
+	if (v == 'not_needed')
+		return 'wg-ad-chip-muted';
+	/* no_effect / breaks / not_applicable / inconclusive - all call for
+	 * attention (each has its own triage direction) */
+	return 'wg-ad-chip-warn';
+}
+
+function probeRouteLabel(r) {
+	if (r == null)
+		return _('not checked');
+	if (r.state == 'direct')
+		return _('DIRECT');
+	if (r.state == 'proxy')
+		return _('proxied') + ((r.chain != null) ? ': ' + r.chain : '');
+	if (r.state == 'no_connection')
+		return _('mihomo could not connect');
+	return _('route not checked');
+}
+
+function probeLegLabel(leg) {
+	if (leg == null)
+		return '—';
+	return leg.class || '?';
+}
+
+/* the Check a domain card: one domain per check (the CLI accepts up to
+ * five), the advanced row carries attempts/timeout, the progress rides
+ * the 2 s fast poll, the results table grows as domains complete. */
+function testsProbeCard(loadError) {
+	var ps = state.tests.probe;
+	var card = E('div', { 'class': 'wg-ad-panel' }, [
+		E('h3', {}, [ _('Check a domain') ])
+	]);
+	if (loadError != null) {
+		card.appendChild(E('div', { 'class': 'alert-message warning' }, [
+			E('p', {}, [ _('The configuration could not be read (%s).')
+				.format((loadError && loadError.message) || 'error') ])
+		]));
+		return card;
+	}
+	var surf = probeSurface();
+	if (!surf.avail) {
+		card.appendChild(E('div', { 'class': 'alert-message warning' }, [
+			E('p', {}, [ _('The installed wanguard-antidpi predates the domain check - update the package') ])
+		]));
+		return card;
+	}
+	var running = probeRunning();
+
+	/* the domain input: the user's own lists suggest, free entry allowed */
+	card.appendChild(E('div', { 'class': 'wg-ad-formrow' }, [
+		E('input', {
+			'class': 'wg-ad-search', 'type': 'text', 'list': 'wg-ad-probe-domains',
+			'placeholder': _('Domain to check'),
+			'value': ps.domain,
+			'disabled': (running || ps.startBusy) ? '' : null,
+			'input': function(ev) { ps.domain = ev.target.value; }
+		}),
+		E('datalist', { 'id': 'wg-ad-probe-domains' },
+			probeSuggestionDomains().map(function(dm) {
+				return E('option', { 'value': dm });
+			}))
+	]));
+	card.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+		_('Your lists suggest the domain; the check measures plain vs the current strategy - zero mutations.')
+	]));
+
+	/* advanced: attempts/timeout (the CLI validates the ranges again) */
+	card.appendChild(E('div', { 'class': 'wg-ad-actions' }, [
+		E('button', {
+			'class': 'wg-ad-copy',
+			'click': ui.createHandlerFn(null, function() {
+				ps.advancedOpen = !ps.advancedOpen;
+				probeRenderProbeCard();
+			})
+		}, [ ps.advancedOpen ? _('Hide advanced') : _('Advanced: attempts and timeout') ])
+	]));
+	if (ps.advancedOpen)
+		card.appendChild(E('div', { 'class': 'wg-ad-formrow' }, [
+			E('input', {
+				'class': 'wg-ad-search', 'type': 'text',
+				'placeholder': _('Attempts (1-3)'), 'value': ps.attempts,
+				'disabled': (running || ps.startBusy) ? '' : null,
+				'input': function(ev) { ps.attempts = ev.target.value; }
+			}),
+			E('input', {
+				'class': 'wg-ad-search', 'type': 'text',
+				'placeholder': _('Timeout seconds (3-10)'), 'value': ps.timeout,
+				'disabled': (running || ps.startBusy) ? '' : null,
+				'input': function(ev) { ps.timeout = ev.target.value; }
+			})
+		]));
+
+	if (ps.error != null)
+		card.appendChild(E('p', { 'class': 'wg-ad-error' }, [ ps.error ]));
+	if (ps.reportError != null)
+		card.appendChild(E('p', { 'class': 'wg-ad-error' }, [ ps.reportError ]));
+
+	if (running) {
+		/* the report copy is fresher than the 10 s status document -
+		 * the progress comes from it whenever it shows the running job */
+		var p = (surf.doc.progress || {});
+		if (ps.report != null && ps.report.state == 'running')
+			p = {
+				done: (ps.report.results != null) ? ps.report.results.length : (p.done != null ? p.done : 0),
+				total: (ps.report.domains != null) ? ps.report.domains.length : (p.total != null ? p.total : '?')
+			};
+		card.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+			_('Running: %s of %s done - the report refreshes every 2 s while the job runs.')
+				.format(String(p.done != null ? p.done : 0), String(p.total != null ? p.total : '?'))
+		]));
+	}
+
+	/* results: the full report is the source; the status summary (domain +
+	 * verdict pairs) is the fallback when only the status doc is around */
+	var results = (ps.report != null && ps.report.results != null) ? ps.report.results : null;
+	if (results == null && surf.doc.verdicts != null)
+		results = surf.doc.verdicts.map(function(v) {
+			return { domain: v.domain, verdict: v.verdict, reason: null,
+				plain: null, desync: null, route: null };
+		});
+	if (results != null && results.length) {
+		results.forEach(function(r) {
+			card.appendChild(chipEl({ cls: probeVerdictChipCls(r.verdict),
+				label: r.domain + ': ' + probeVerdictLabel(r.verdict),
+				title: r.reason || '' }));
+		});
+		var table = E('table', { 'class': 'wg-ad-table' });
+		table.appendChild(E('tr', {}, [
+			E('th', {}, [ _('Domain') ]),
+			E('th', {}, [ _('Without strategy') ]),
+			E('th', {}, [ _('With current strategy') ]),
+			E('th', {}, [ _('Route') ]),
+			E('th', {}, [ _('Verdict') ])
+		]));
+		results.forEach(function(r) {
+			table.appendChild(E('tr', {}, [
+				E('td', {}, [ r.domain ]),
+				E('td', { 'class': 'wg-ad-check-muted',
+					'title': (r.plain && r.plain.detail) || '' },
+					[ probeLegLabel(r.plain) ]),
+				E('td', { 'class': 'wg-ad-check-muted',
+					'title': (r.desync && r.desync.detail) || '' },
+					[ probeLegLabel(r.desync) ]),
+				E('td', { 'title': (r.route && r.route.detail) || '' },
+					[ probeRouteLabel(r.route) ]),
+				E('td', { 'title': r.reason || '' },
+					[ probeVerdictLabel(r.verdict) ])
+			]));
+		});
+		card.appendChild(table);
+		if (!running) {
+			/* the triage actions (the verdict tells WHERE to go next) */
+			card.appendChild(E('div', { 'class': 'wg-ad-actions' }, [
+				E('button', { 'class': 'btn cbi-button',
+					'click': ui.createHandlerFn(null, testsProbeStart)
+				}, [ _('Re-run') ]),
+				E('button', { 'class': 'btn cbi-button',
+					'click': ui.createHandlerFn(null, function() {
+						ps.domain = '';
+						probeRenderProbeCard();
+					})
+				}, [ _('Check another domain') ]),
+				E('button', { 'class': 'btn cbi-button',
+					'click': ui.createHandlerFn(null, function() { switchTab('profiles'); })
+				}, [ _('Try another strategy') ])
+			]));
+			card.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+				_('The verdict is valid for the strategy that was live during the check.')
+			]));
+		}
+	}
+
+	card.appendChild(E('div', { 'class': 'wg-ad-actions' }, [
+		(!running)
+			? E('button', {
+				'class': 'btn cbi-button cbi-button-action',
+				'click': ui.createHandlerFn(null, testsProbeStart),
+				'disabled': ps.startBusy ? '' : null
+			}, [ _('Start check') ])
+			: E('button', {
+				'class': 'btn cbi-button',
+				'click': ui.createHandlerFn(null, testsProbeCancel),
+				'disabled': ps.startBusy ? '' : null
+			}, [ _('Cancel check') ])
+	]));
+	if (!running && !(results != null && results.length))
+		card.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+			_('Not tested yet - start a check to measure the current strategy.')
+		]));
+	return card;
+}
+
+function testsProbeStart() {
+	var ps = state.tests.probe;
+	ps.error = null;
+	var domain = (ps.domain || '').replace(/^\s+|\s+$/g, '').toLowerCase();
+	if (!domainIsValid(domain)) {
+		ps.error = _('Enter a valid domain (for example example.org).');
+		probeRenderProbeCard();
+		return;
+	}
+	var attempts = 2, timeout = 6;
+	if (ps.attempts != null && ps.attempts !== '') {
+		attempts = parseInt(ps.attempts, 10);
+		if (isNaN(attempts) || attempts < 1 || attempts > 3) {
+			ps.error = _('Attempts must be a number 1-3.');
+			probeRenderProbeCard();
+			return;
+		}
+	}
+	if (ps.timeout != null && ps.timeout !== '') {
+		timeout = parseInt(ps.timeout, 10);
+		if (isNaN(timeout) || timeout < 3 || timeout > 10) {
+			ps.error = _('The timeout must be a number 3-10 (seconds).');
+			probeRenderProbeCard();
+			return;
+		}
+	}
+	ps.startBusy = true;
+	state.busy = true;
+	probeRenderProbeCard();
+	callCli(CLI, [ 'probe', 'start', '--domain', domain,
+		'--attempts', String(attempts), '--timeout', String(timeout) ]).then(function(res) {
+		ps.startBusy = false;
+		state.busy = false;
+		if (res && res.code != 0) {
+			/* the CLI's own reason (invalid domain, budget exceeded, a
+			 * job already running) - the first stderr line */
+			ps.error = (typeof res.stderr == 'string' && res.stderr.length)
+				? res.stderr.split('\n')[0].trim() : _('The check failed to start');
+			probeRenderProbeCard();
+			return;
+		}
+		ps.report = null;
+		ps.reportError = null;
+		ps.syncedAt = null;
+		probeRenderProbeCard();
+		probePollStart();
+		probeTick(true);
+	}).catch(function() {
+		ps.startBusy = false;
+		state.busy = false;
+		ps.error = _('The check failed to start');
+		probeRenderProbeCard();
+	});
+}
+
+function testsProbeCancel() {
+	var ps = state.tests.probe;
+	if (ps.startBusy)
+		return;
+	ps.startBusy = true;
+	state.busy = true;
+	probeRenderProbeCard();
+	callCli(CLI, [ 'probe', 'cancel' ]).then(function(res) {
+		ps.startBusy = false;
+		state.busy = false;
+		if (res && res.code != 0) {
+			ps.error = (typeof res.stderr == 'string' && res.stderr.length)
+				? res.stderr.split('\n')[0].trim() : _('The check could not be cancelled');
+		}
+		probeTick(true);
+	}).catch(function() {
+		ps.startBusy = false;
+		state.busy = false;
+		ps.error = _('The check could not be cancelled');
+		probeRenderProbeCard();
+	});
+}
+
 /* ---------- overview: validation card (#81) ---------- */
 
 /* tunnel exclusions row: derived from the status document (#76) - the CLI
@@ -672,8 +1153,9 @@ function hostlistDetail(h) {
 
 /* The full row set ALWAYS renders: check rows stay muted (— / Not run yet)
  * until the first Run checks, the tunnel row is live from the status
- * document, and the provider row is a standing muted "Not tested" (active
- * probing is its own backlog stage, #92). */
+ * document, and the Strategy effectiveness row is live from the status
+ * probe key (#130: not tested / helps on N of M / stale strategy / not
+ * testable - the honest states, driven by the #129 probe CLI). */
 function buildValidationCard() {
 	var card = E('div', { 'class': 'wg-ad-panel' }, [
 		E('h3', {}, [ _('Validation') ])
@@ -697,9 +1179,18 @@ function buildValidationCard() {
 	table.appendChild(checkRow(_('Hostlist'), ck('hostlist'), hostlistDetail(c != null ? c.hostlist : null)));
 	var tc = tunnelCheck();
 	table.appendChild(checkRow(_('Tunnel exclusions'), tc.ok, tc.detail));
-	table.appendChild(checkRow(_('Provider effectiveness'), null,
-		_('Not tested - active probing arrives in a later release')));
+	var pe = probeEffectiveness();
+	table.appendChild(checkRow(_('Strategy effectiveness'), pe.ok, pe.detail));
 	card.appendChild(table);
+
+	/* the rendered-strategy warnings of the last check run (#130: the
+	 * apply --check --json doc carries warnings[]; before the first run
+	 * the live-argv chip in the header carries the same class) */
+	var cw = (state.checkDoc != null) ? state.checkDoc.warnings : null;
+	if (cw != null && cw.length)
+		card.appendChild(chipEl({ cls: 'wg-ad-chip-warn',
+			label: _('Strategy warnings: %d').format(cw.length),
+			title: cw.join('\n') }));
 
 	if (state.checkDoc == null && state.checkError == null)
 		card.appendChild(E('p', { 'class': 'wg-ad-hint' }, [ _('Not run yet.') ]));
@@ -4181,15 +4672,17 @@ function renderPolicies() {
 
 /* Observability of the engine: the queue counters with the per-tick delta
  * (the measurement window that backs the header's "Processing active"
- * chip), the full validation panel (the same Run checks surface as the
- * Overview - buildValidationCard is reused, provider effectiveness stays
- * the honest "Not tested" row, #92), the engine.debug toggle (a staged
- * UCI edit through the shared apply pipeline - the flag rides the engine
- * argv, so a flip is a restart; nfqws2 accepts ONLY 0/1, the #70 fact) and
- * the log viewer (an on-demand `events --json` fetch - the filter and the
- * tail bound run on the router, the browser never pulls the raw ring).
- * Per-tick only the counters card is patched; the log snapshot and the
- * debug editor survive ticks. */
+ * chip), the domain check card (the #129 probe CLI with a 2 s report poll
+ * while a job runs - #130), the full validation panel (the same Run checks
+ * surface as the Overview - buildValidationCard is reused, the Strategy
+ * effectiveness row is live from the status probe key, #130), the
+ * engine.debug toggle (a staged UCI edit through the shared apply
+ * pipeline - the flag rides the engine argv, so a flip is a restart;
+ * nfqws2 accepts ONLY 0/1, the #70 fact) and the log viewer (an on-demand
+ * `events --json` fetch - the filter and the tail bound run on the router,
+ * the browser never pulls the raw ring). Per-tick only the counters card
+ * is patched; the log snapshot, the debug editor and the check card's
+ * inputs survive ticks. */
 
 var LOG_FILTERS = [
 	{ id: 'engine', label: 'Engine (nfqws2 + wanguard-antidpi)' },
@@ -4480,9 +4973,25 @@ function buildTestsView(node, loadError) {
 	state.tests.countersHost = countersHost;
 	countersHost.appendChild(testsCountersCard());
 	node.appendChild(countersHost);
+	/* the domain check card (#130): its holder is patched by the 2 s
+	 * probe poll while a job runs (the log snapshot, the debug editor
+	 * and the card's own inputs survive ticks via state) */
+	var probeHost = E([]);
+	state.tests.probeHost = probeHost;
+	probeHost.appendChild(testsProbeCard(loadError));
+	node.appendChild(probeHost);
+	if (probeRunning()) {
+		/* a job is in flight (started here or from the CLI): the fast
+		 * poll resumes so the progress and the results stay live */
+		probePollStart();
+		probeTick(true);
+	} else {
+		probeSyncReport();
+	}
 	/* the validation panel: the Overview card reused verbatim (issue: a
 	 * duplicate or a link - the duplicate keeps Run checks reachable from
-	 * both tabs; provider effectiveness stays "Not tested", #92) */
+	 * both tabs; the Strategy effectiveness row is live from the status
+	 * probe key, #130) */
 	node.appendChild(buildValidationCard());
 	node.appendChild(testsDebugCard(loadError));
 	node.appendChild(testsLogCard());
@@ -4518,6 +5027,7 @@ function renderTests() {
 function testsAfterConfigChange() {
 	state.tests.origDebug = null;
 	state.tests.countersHost = null;
+	state.tests.probeHost = null;
 	if (state.activeTab == 'tests')
 		renderTests();
 }
@@ -4726,5 +5236,15 @@ return L.Class.extend({
 	testsFetchLog: testsFetchLog,
 	testsToggleDebug: testsToggleDebug,
 	testsAfterConfigChange: testsAfterConfigChange,
+	probeSurface: probeSurface,
+	probeRunning: probeRunning,
+	probeEffectiveness: probeEffectiveness,
+	probePollStart: probePollStart,
+	probePollStop: probePollStop,
+	probeTick: probeTick,
+	probeRenderProbeCard: probeRenderProbeCard,
+	testsProbeCard: testsProbeCard,
+	testsProbeStart: testsProbeStart,
+	testsProbeCancel: testsProbeCancel,
 	copyText: copyText
 });

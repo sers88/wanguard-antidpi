@@ -54,6 +54,13 @@
  *     is the single source - the tier-0 PROFILE_PRESETS copy in core.js
  *     and the README prose stay byte-identical to it, the catalog shape
  *     (6 word entries + 5 informational) is pinned
+ *   - #130 Domain check: the Check a domain card (own-list suggestions,
+ *     advanced attempts/timeout, start/cancel, the 2 s report poll that
+ *     removes itself), the results table with the verdict chips and the
+ *     triage actions, the Strategy effectiveness validation row (idle /
+ *     helps N of M / stale strategy / not testable / interrupted /
+ *     cancelled / old-CLI degradation) and the Strategy warnings chip
+ *     (live argv + the apply --check --json warnings[])
  *
  * The status document is built DYNAMICALLY from the committed UCI store
  * (the #87 smoke lesson: a mutable hand-built doc breaks the apply-cycle
@@ -414,7 +421,15 @@ global.document = {
 	}
 };
 
-const poll = { add(fn) { poll._cbs.push(fn); }, _cbs: [] };
+/* poll stub: the real LuCI poll.add(fn, interval) + poll.remove(fn); the
+ * interval is recorded so suites can assert the fast probe poll (#130)
+ * registers at 2 s and removes itself when the job ends */
+const poll = {
+	_cbs: [],
+	add(fn, interval) { poll._cbs.push(fn); poll._intervals.push([ fn, interval ]); },
+	remove(fn) { poll._cbs = poll._cbs.filter((f) => f !== fn); poll._intervals = poll._intervals.filter((p) => p[0] !== fn); },
+	_intervals: []
+};
 const Class = function() {}; Class.prototype = {};
 Class.extend = function(p) { const F = function() {}; F.prototype = Object.assign(Object.create(this.prototype), p); F.extend = Class.extend; return F; };
 const L = { Class };
@@ -532,6 +547,8 @@ const STATUS = (o) => JSON.stringify(Object.assign({
 	scope: { enabled: false, sources: [] },
 	pending: { count: 0, sections: [] },
 	events: [ 'line1' ],
+	probe: { state: 'idle', tested_at: null, verdicts: null, progress: null, strategy_current: null },
+	strategy_warnings: [],
 	degraded: {}
 }, o));
 
@@ -629,8 +646,8 @@ suite('#80/#81 overview: strategy, tunnel, validation, pending bar', async () =>
 
 	/* -- validation card -- */
 	ok('validation: Not run yet before the first check', texts().includes('Not run yet'));
-	ok('validation: provider effectiveness = Not tested', texts().includes('Provider effectiveness') &&
-		texts().includes('Not tested'));
+	ok('validation: Strategy effectiveness row (idle = Not tested)', texts().includes('Strategy effectiveness') &&
+		texts().includes('Not tested - run a domain check'));
 	ok('validation: tunnel exclusions row derived from status', texts().includes('Tunnel exclusions'));
 	const runBtn = findButton(ad.state.bodyNode, 'Run checks');
 	ok('validation: Run checks button', runBtn != null);
@@ -2587,8 +2604,9 @@ suite('#88 tests: counters delta, debug toggle, log viewer, degradations', async
 		!/\+\d/.test(texts()), texts());
 	ok('TCP/UDP rule rows', texts().includes('TCP (443) queue') && texts().includes('UDP (443) queue'), texts());
 
-	ok('validation panel reused (Run checks + provider row)', btn('Run checks') != null &&
-		texts().includes('Provider effectiveness') && texts().includes('Not tested'), texts());
+	ok('validation panel reused (Run checks + effectiveness row)', btn('Run checks') != null &&
+		texts().includes('Strategy effectiveness') &&
+		texts().includes('predates the probe'), texts());
 	ok('validation honest: Not run yet', texts().includes('Not run yet.'), texts());
 
 	ok('debug card renders', texts().includes('Engine verbose logging'), texts());
@@ -2989,6 +3007,280 @@ suite('#128 library picker: header, cards, filters, Use, note/preset, advanced, 
 	await tick();
 });
 
+/* ==================== #130: domain check + Strategy effectiveness ==================== */
+
+suite('#130 domain check: card, progress, verdict, validation line, warnings, degradation', async () => {
+	/* the mutable probe surfaces the suite drives: the fast poll reads the
+	 * report document, the validation row reads the status probe key */
+	let REPORT = { schema: 1, state: 'idle' };
+	let PROBE_KEY = { state: 'idle', tested_at: null, verdicts: null, progress: null, strategy_current: null };
+	let STRATEGY_WARNINGS = [];
+	let CHECK_WARNINGS = null;  /* the apply --check --json warnings[] the route answers */
+	let START_MODE = 'ok';      /* 'ok' | 'busy' | 'fail' */
+	let LAST_START_ARGS = null;
+	let CANCEL_CALLED = false;
+	let CHECK_CALLED = 0;
+
+	function buildDoc() {
+		return JSON.stringify({
+			service: { enabled: true, pid: '9', uptime_s: 9 },
+			engine: { pid: '9', version: 'nfqws2 v1.0.8', profiles: 1, profile_sections: [],
+				policies: 0, policy_sections: [],
+				hostlists: [ '/usr/share/wanguard-antidpi/whitelist.hosts' ],
+				running_argv: [ 'nfqws2', '--filter-tcp=443', '--payload=tls_client_hello' ] },
+			nft: { table_present: true,
+				counters: { tcp: { packets: 1, bytes: 1 }, udp: { packets: 1, bytes: 1 } } },
+			tunnel: { hosts: [], entries: [], update_interval_h: 6, expire_hours: 24,
+				cron: { ok: true, lines: 1 } },
+			whitelist: { mode: 'whitelist', domains: [ 'alpha.example', 'beta.example' ],
+				file: { exists: true, mtime: 1 } },
+			mihomo: { state: 'installed', mark: '0x10000000', install_on_start: true, backup: true,
+				running: true, api: '0.0.0.0:9090', config: '/x', config_missing: false },
+			scope: { enabled: false, sources: [] },
+			pending: { count: 0, sections: [] },
+			events: [],
+			probe: PROBE_KEY,
+			strategy_warnings: STRATEGY_WARNINGS,
+			degraded: {}
+		});
+	}
+
+	SERVER = freshServer();
+	UCI = makeUci(SERVER);
+
+	RPC.routes['file.exec'] = (cmd, params) => {
+		const sub = (params && params[0]) || '';
+		if (sub === 'status')
+			return Promise.resolve({ code: 0, stdout: buildDoc(), stderr: '' });
+		if (sub === 'engine-cmdline')
+			return Promise.resolve({ code: 0, stdout: BASE_CMDLINE, stderr: '' });
+		if (sub === 'apply' && params.indexOf('--check') >= 0) {
+			CHECK_CALLED++;
+			return Promise.resolve({ code: 0, stdout: JSON.stringify({ ok: true, checks: {}, warnings: CHECK_WARNINGS }), stderr: '' });
+		}
+		if (sub === 'probe' && params[1] === 'report')
+			return Promise.resolve({ code: 0, stdout: JSON.stringify(REPORT), stderr: '' });
+		if (sub === 'probe' && params[1] === 'start') {
+			LAST_START_ARGS = params.slice();
+			if (START_MODE === 'busy')
+				return Promise.resolve({ code: 1, stdout: '', stderr: 'probe: a probe is already running (pid 42) - `probe cancel` or wait' });
+			if (START_MODE === 'fail')
+				return Promise.resolve({ code: 1, stdout: '', stderr: 'probe start: plan worst-case 200s exceeds the 120s budget - reduce domains, attempts or timeout' });
+			const dom = params[params.indexOf('--domain') + 1];
+			REPORT = { schema: 1, state: 'running', pid: 42, started_at: 1000, finished_at: null,
+				domains: [ dom ], attempts: 2, timeout: 6, strategy_argv: [ '--filter-tcp=443' ],
+				warnings: [], results: [], error: null };
+			PROBE_KEY = { state: 'running', tested_at: 1000, verdicts: null,
+				progress: { done: 0, total: 1 }, strategy_current: null };
+			return Promise.resolve({ code: 0, stdout: 'probe started: 1 domain(s)\n', stderr: '' });
+		}
+		if (sub === 'probe' && params[1] === 'cancel') {
+			CANCEL_CALLED = true;
+			REPORT = Object.assign({}, REPORT, { state: 'cancelled', finished_at: 1100 });
+			PROBE_KEY = { state: 'cancelled', tested_at: 1000, verdicts: null, progress: null, strategy_current: null };
+			return Promise.resolve({ code: 0, stdout: 'probe: cancelled (pid 42)\n', stderr: '' });
+		}
+		return Promise.resolve({ code: 2, stdout: '', stderr: 'unexpected: ' + params.join(' ') });
+	};
+	RPC.routes['uci.revert'] = (conf) => { RPC._reverted = conf; return Promise.resolve({ code: 0 }); };
+
+	ad = loadCore();
+	v = loadView(ad);
+	await v.load();
+	v.render();
+	await ad.refresh(); ad.update();
+
+	function effRow() {
+		return findAll(ad.state.bodyNode, (n) => n.tag === 'tr' &&
+			flat(n).indexOf('Strategy effectiveness') === 0)[0] || null;
+	}
+	function effMarkCls() {
+		const r = effRow();
+		if (!r) return null;
+		const tds = r.children.filter((c) => c.tag === 'td');
+		return tds.length >= 2 ? (tds[1].attrs.class || '') : null;
+	}
+	async function gotoTests() {
+		/* a forced refresh + body render: switchTab returns early when the
+		 * tab is already active, and the suite drives the CLI stubs
+		 * directly - the status document must be refetched first */
+		await ad.refresh();
+		ad.state.activeTab = 'tests';
+		ad.renderBody();
+		await tick(); await tick(); await tick();
+	}
+
+	/* -- A. the card skeleton (idle): input + own-list suggestions + advanced -- */
+	await gotoTests();
+	ok('check card: rendered on Tests', texts().includes('Check a domain'));
+	const domInput = inputByPh('Domain to check');
+	ok('check card: the domain input', domInput != null);
+	const dl = findAll(ad.state.bodyNode, (n) => n.tag === 'datalist')[0] || null;
+	const dlVals = dl ? dl.children.map((c) => c.attrs.value) : [];
+	ok('check card: suggestions from own lists (legacy + domainlist)',
+		dlVals.indexOf('alpha.example') >= 0 && dlVals.indexOf('zeta.example') >= 0, dlVals);
+	ok('check card: Start check button', btn('Start check') != null);
+	ok('check card: no results yet - the honest hint',
+		texts().includes('Not tested yet - start a check'));
+
+	/* -- B. the idle Strategy effectiveness row (both tabs) -- */
+	ok('validation row idle: muted mark + the run-a-check pointer',
+		effMarkCls() != null && effMarkCls().indexOf('wg-ad-check-muted') >= 0 &&
+		texts().includes('Not tested - run a domain check'));
+
+	/* -- C. client-side validation before any rpc -- */
+	type(domInput, 'not a domain');
+	click(btn('Start check'));
+	await tick(); await tick();
+	ok('check card: invalid domain rejected inline (no rpc)',
+		texts().includes('Enter a valid domain') && LAST_START_ARGS == null);
+
+	/* -- D. Start (advanced defaults): the fast poll registers at 2 s -- */
+	type(inputByPh('Domain to check'), 'Alpha.Example');
+	click(btn('Start check'));
+	await tick(); await tick(); await tick();
+	ok('check: start rpc carries the CLI arg grammar',
+		LAST_START_ARGS != null &&
+		LAST_START_ARGS.join(' ') === 'probe start --domain alpha.example --attempts 2 --timeout 6',
+		LAST_START_ARGS);
+	const fastEntry = poll._intervals.find((p) => p[1] === 2) || null;
+	ok('check: the fast poll registered at 2 s', fastEntry != null);
+	ok('check: progress line while running', texts().includes('Running: 0 of 1 done'));
+	ok('check: the input is locked while running', inputByPh('Domain to check').attrs.disabled === '');
+	ok('check: Cancel check replaces Start while running', btn('Cancel check') != null && btn('Start check') == null);
+
+	/* -- E. mid-run progress from the report -- */
+	REPORT = Object.assign({}, REPORT, { results: [ { domain: 'alpha.example',
+		route: { state: 'direct', chain: 'DIRECT', detail: null },
+		plain: { class: 'tls_drop', mixed: false, attempts: [] },
+		desync: null, verdict: null, reason: null } ] });
+	const fastCb = fastEntry[0];
+	await fastCb(); await tick();
+	ok('check: the report poll fetched the mid-run results',
+		texts().includes('Running: 1 of 1 done') && texts().includes('alpha.example') &&
+		texts().includes('tls_drop'));
+
+	/* -- F. cancel: the rpc fires, the poll removes itself, the row flips -- */
+	click(btn('Cancel check'));
+	await tick(); await tick(); await tick(); await tick();
+	ok('check: cancel rpc fired', CANCEL_CALLED);
+	ok('check: the fast poll removed itself after the job ended',
+		!poll._intervals.some((p) => p[1] === 2));
+	ok('validation row cancelled: the honest interrupted-class state',
+		texts().includes('The last check was cancelled before completion'));
+
+	/* -- G. done + helps + current strategy: the green verdict state -- */
+	PROBE_KEY = { state: 'done', tested_at: 1700000042,
+		verdicts: [ { domain: 'alpha.example', verdict: 'helps' } ],
+		progress: null, strategy_current: true };
+	REPORT = { schema: 1, state: 'done', pid: 42, started_at: 1700000000, finished_at: 1700000042,
+		domains: [ 'alpha.example' ], attempts: 2, timeout: 6,
+		strategy_argv: [ '--filter-tcp=443' ], warnings: [],
+		results: [ { domain: 'alpha.example',
+			route: { state: 'direct', chain: 'DIRECT', detail: null },
+			plain: { class: 'tls_drop', mixed: false, attempts: [] },
+			desync: { class: 'ok', mixed: false, attempts: [] },
+			verdict: 'helps', reason: 'plain tls_drop, desync ok' } ],
+		error: null };
+	await gotoTests();
+	ok('validation row helps: ok mark + the N of M line',
+		effMarkCls().indexOf('wg-ad-check-ok') >= 0 &&
+		texts().includes('Helps on 1 of 1 domains'));
+	ok('check results: the verdict chip', texts().includes('alpha.example: helps'));
+	ok('check results: the legs table (plain/desync/route)',
+		texts().includes('Without strategy') && texts().includes('With current strategy') &&
+		texts().includes('tls_drop') && texts().includes('DIRECT'));
+	ok('check triage: Re-run / Check another domain / Try another strategy',
+		btn('Re-run') != null && btn('Check another domain') != null &&
+		btn('Try another strategy') != null);
+	click(btn('Try another strategy'));
+	await tick();
+	ok('check triage: Try another strategy lands on Profiles', ad.state.activeTab === 'profiles');
+	await gotoTests();
+
+	/* -- H. stale strategy: the run predates the current argv -- */
+	PROBE_KEY = Object.assign({}, PROBE_KEY, { strategy_current: false });
+	await gotoTests();
+	ok('validation row stale strategy: muted + the re-run pointer',
+		effMarkCls().indexOf('wg-ad-check-muted') >= 0 &&
+		texts().includes('Not tested for the current strategy'));
+
+	/* -- I. error state: not testable on this device -- */
+	PROBE_KEY = { state: 'error', tested_at: 1700000000, verdicts: null,
+		progress: null, strategy_current: null, error: 'the mihomo mixed-port is missing' };
+	await gotoTests();
+	ok('validation row error: FAILED mark + the reason',
+		effMarkCls().indexOf('wg-ad-check-fail') >= 0 &&
+		texts().includes('Not testable on this device: the mihomo mixed-port is missing'));
+
+	/* -- J. interrupted (a dead worker behind a running report) -- */
+	PROBE_KEY = { state: 'interrupted', tested_at: 1700000000, verdicts: null,
+		progress: null, strategy_current: null };
+	await gotoTests();
+	ok('validation row interrupted', texts().includes('The last check was interrupted - re-run it'));
+
+	/* -- K. degradation: an old CLI without the probe key -- */
+	PROBE_KEY = null;
+	await gotoTests();
+	ok('degradation: validation row names the old package',
+		texts().includes('predates the probe - update the package'));
+	ok('degradation: the check card degrades instead of failing',
+		texts().includes('predates the domain check') && btn('Start check') == null);
+	PROBE_KEY = { state: 'idle', tested_at: null, verdicts: null, progress: null, strategy_current: null };
+
+	/* -- L. start failures carry the CLI's own reason -- */
+	await gotoTests();
+	START_MODE = 'busy';
+	type(inputByPh('Domain to check'), 'alpha.example');
+	click(btn('Start check'));
+	await tick(); await tick(); await tick();
+	ok('check: a busy slot surfaces the CLI reason inline',
+		texts().includes('a probe is already running'));
+	START_MODE = 'fail';
+	click(btn('Start check'));
+	await tick(); await tick();
+	ok('check: a budget rejection surfaces the CLI reason inline',
+		texts().includes('exceeds the 120s budget'));
+	START_MODE = 'ok';
+
+	/* -- M. advanced fields ride the start call -- */
+	click(btn('Advanced: attempts and timeout'));
+	await tick();
+	type(inputByPh('Attempts (1-3)'), '9');
+	type(inputByPh('Timeout seconds (3-10)'), 'alpha.example');
+	click(btn('Start check'));
+	await tick(); await tick();
+	ok('check: advanced attempts validated client-side',
+		texts().includes('Attempts must be a number 1-3'));
+	type(inputByPh('Attempts (1-3)'), '3');
+	type(inputByPh('Timeout seconds (3-10)'), '3');
+	click(btn('Start check'));
+	await tick(); await tick(); await tick();
+	ok('check: valid advanced values ride the rpc',
+		LAST_START_ARGS.join(' ') === 'probe start --domain alpha.example --attempts 3 --timeout 3',
+		LAST_START_ARGS);
+	/* drain the running state the start stub produced */
+	click(btn('Cancel check'));
+	await tick(); await tick(); await tick(); await tick();
+
+	/* -- N. the Strategy warnings chip: live argv + the check document -- */
+	STRATEGY_WARNINGS = [ 'block 1: --lua-desync=multisplit has no --payload= before it in the block - the engine starts the function inert' ];
+	await ad.refresh(); ad.update(); await tick();
+	ok('warnings chip: the live-argv chip in the header',
+		hchips().some((c) => c.indexOf('Strategy warnings: 1') === 0), hchips());
+	STRATEGY_WARNINGS = [];
+	/* the check document path: Run checks with warnings[] -> the validation card chip */
+	CHECK_WARNINGS = [ 'block 2: --lua-desync=fake has no --payload= before it in the block - the engine starts the function inert' ];
+	const checksBefore = CHECK_CALLED;
+	const runChecksBtn = btn('Run checks');
+	click(runChecksBtn);
+	await tick(); await tick(); await tick(); await tick();
+	ok('warnings chip: the check document carries warnings[] to the validation card',
+		CHECK_CALLED > checksBefore &&
+		texts().includes('Strategy warnings: 1'));
+	CHECK_WARNINGS = null;
+});
+
 /* ==================== #127 strategy library sync ==================== */
 
 /* the catalog (router/strategies.json) is the single source for the preset
@@ -3049,6 +3341,7 @@ suite('#127 strategy library: catalog <-> core.js <-> README byte-exact sync', a
 		UI._notes.length = 0;
 		UI._changesInits = 0;
 		poll._cbs.length = 0;
+		poll._intervals.length = 0;
 		RPC.routes = {};
 		delete RPC._reverted;
 		global.document.execCommand = null;

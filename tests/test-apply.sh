@@ -46,6 +46,7 @@
 #   [13] good strategy -> the preflight passes while the old engine holds
 #        the queue, the restart goes through (#126)
 #   [14] inert block (--lua-desync= without a preceding --payload=) -> lint
+#        warn + --check --json warnings[] (issue #130)
 #        warn on stderr, apply still green (#126)
 #   [11] tunnel resolution failure -> PARTIAL (exit 2), everything else ok
 #        (kept last: its unresolvable host would taint every later apply)
@@ -542,6 +543,12 @@ run OUT RC "$CLI" apply
 assert_out 'strategy lint:' "$OUT"
 assert_out 'has no --payload= before it in the block' "$OUT"
 assert_out 'apply: engine: restarted' "$OUT"
+# the --json check carries the same lint in warnings[] (issue #130)
+run OUT RC "$CLI" apply --check --json
+[ "$RC" = 0 ] || fail "check with a lint warn must stay green (got $RC): $OUT"
+"$CLI" apply --check --json > "$JS" || true
+ucode -e "import { open } from 'fs'; let s = json(open('$JS').read('all')); if (type(s.warnings) != 'array' || length(s.warnings) < 1) { warn('expected warnings[] with the inert-block entry\n'); exit(1); } if (index(s.warnings[0], 'has no --payload= before it') < 0) { warn('unexpected warning text\n'); exit(1); }" \
+	|| fail "--check --json lost the warnings[] surface (issue #130)"
 uci delete wanguard-antidpi.prof_lint
 uci commit wanguard-antidpi
 run OUT RC "$CLI" apply

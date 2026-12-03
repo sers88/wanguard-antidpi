@@ -3713,6 +3713,12 @@ function cmd_status() {
 	let pr = status_probe_info();
 	if (pr.degraded != null)
 		degraded.probe = pr.degraded;
+	// structural lint over the LIVE argv (no extra spawn: the running
+	// cmdline is already captured). null = the engine is stopped - nothing
+	// live to warn about (the rendered truth stays with apply --check,
+	// whose --json doc carries its own warnings array).
+	let swarns = (type(en.running_argv) == 'array')
+		? strategy_lint_warnings(en.running_argv) : null;
 
 	let s = {
 		service: status_service_info(),
@@ -3734,6 +3740,7 @@ function cmd_status() {
 		pending: { count: p.count, sections: p.sections },
 		events: ev.lines,
 		probe: pr,
+		strategy_warnings: swarns,
 		degraded: degraded
 	};
 
@@ -3802,6 +3809,12 @@ function cmd_status() {
 	else if (pr.strategy_current == true)
 		pline += ', strategy current';
 	print(pline + '\n');
+	// the live-argv lint (issue #130): the warnings the engine runs with
+	// RIGHT NOW - the same inert-lua lines apply --check prints for the
+	// rendered truth
+	if (swarns != null && length(swarns) > 0)
+		for (let i = 0; i < length(swarns); i++)
+			print('strategy warning: ' + swarns[i] + '\n');
 	if (length(keys(degraded)) > 0)
 		print('degraded: ' + join_lines(keys(degraded)) + '\n');
 }
@@ -3948,6 +3961,9 @@ function engine_preflight_run(words) {
 function apply_check_run(want_json) {
 	let checks = {};
 	let ok = true;
+	// structural lint of the rendered strategy (issue #130 carries it in
+	// the --json document; human mode keeps printing the warn lines)
+	let lint = null;
 
 	// config: the full engine argv render (UCI strict section, whitelist
 	// validation, address validation). Probed in a child so a die() inside
@@ -3980,10 +3996,10 @@ function apply_check_run(want_json) {
 			checks.config = { ok: true, detail: null };
 		}
 		// structural lint (issue #126): warns only - legal-for-the-engine
-		// but inert. Human mode only: --json stays a pure document (the
-		// warnings[] surface is a later UX stage).
+		// but inert. Human mode prints the warn lines; --json carries the
+		// same array in warnings[] (the LuCI Strategy warnings chip)
+		lint = strategy_lint_warnings(words);
 		if (!want_json) {
-			let lint = strategy_lint_warnings(words);
 			for (let wi = 0; wi < length(lint); wi++)
 				warn('wanguard-antidpi: strategy lint: ' + lint[wi] + '\n');
 		}
@@ -4081,7 +4097,7 @@ function apply_check_run(want_json) {
 		ok = false;
 
 	if (want_json) {
-		printf('%J\n', { ok: ok, checks: checks });
+		printf('%J\n', { ok: ok, checks: checks, warnings: lint });
 	} else {
 		print('check: config: ' + (checks.config.ok ? 'ok' : 'FAILED - ' + checks.config.detail) + '\n');
 		print('check: nft: ' + (checks.nft.ok ? 'ok' : 'FAILED - ' + checks.nft.detail) + '\n');
