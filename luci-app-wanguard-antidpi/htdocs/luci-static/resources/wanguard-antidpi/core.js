@@ -154,6 +154,22 @@ var state = {
 		},
 		probeHost: null   /* the probe card holder - patched by the fast poll */
 	},
+	wizard: {           /* fix wizard (#131): symptom -> measurement -> triage
+	                       -> one-click STAGED fixes (the DESIGN 5.3 drawer) */
+		open: false,      /* the drawer is rendered on the Tests tab (that tab
+		                       does not rebuild per poll tick - inputs survive) */
+		symptom: null,    /* the catalog symptom id (WIZARD_SYMPTOMS) */
+		input: '',        /* the domain input text (the typing buffer) */
+		domain: '',       /* the MEASURED domain (set at Run time - the triage
+		                       and every fix stage read this, not the input) */
+		error: null,      /* inline wizard error (start/coverage failures) */
+		explain: null,    /* the coverage precheck doc (`explain <host> --json`) */
+		explainFor: null, /* the domain the explain doc answers (staleness guard) */
+		argvBefore: null, /* { strategy, policies } keys at drawer open - the
+		                       restart-badge baseline (captured BEFORE staging) */
+		staged: null      /* the last staged fix summary { kind, label }|null */
+	},
+	wizardHost: null,     /* the wizard drawer holder - patched with the probe poll */
 	prevCounters: null, /* the counters snapshot of the previous tick (#88 deltas) */
 	busy: false
 };
@@ -803,16 +819,29 @@ function probeRenderProbeCard() {
 	}
 	state.tests.probeHost.innerHTML = '';
 	state.tests.probeHost.appendChild(testsProbeCard(null));
+	/* the fix wizard (#131) rides the same poll: its progress line and
+	 * the triage block patch together with the card */
+	wizardRender();
 }
 
-function probeHostDetached() {
-	var h = state.tests.probeHost;
+function probeHostDetached(h) {
+	h = (h != null) ? h : state.tests.probeHost;
 	if (h == null)
 		return true;
 	/* the real DOM connectivity flag; harness nodes do not carry it */
 	if (typeof h.isConnected != 'undefined')
 		return !h.isConnected;
 	return false;
+}
+
+/* the wizard drawer holder patch (mirrors the probe card holder) */
+function wizardRender() {
+	if (!state.wizard.open || state.wizardHost == null)
+		return;
+	if (probeHostDetached(state.wizardHost))
+		return; /* the next full tab render rebuilds the drawer */
+	state.wizardHost.innerHTML = '';
+	state.wizardHost.appendChild(wizardPanel(null));
 }
 
 /* the local report copy can be stale or missing when a job ENDED outside
@@ -1194,21 +1223,34 @@ function testsProbeStart(domainsOverride) {
 			return;
 		}
 	}
+	/* the card owns where the error shows: its own inline line */
+	probeStartCall(domains, attempts, timeout, function(msg) {
+		ps.error = msg;
+		probeRenderProbeCard();
+	});
+}
+
+/* the shared probe-start tail (#130 card, #131 wizard): builds the CLI
+ * args, runs the rpc under the busy flags, arms the fast poll. The
+ * caller keeps its own validation and receives the CLI's own failure
+ * reason through fail(message) - the calling surface decides where the
+ * error text shows (the card's inline line or the wizard's). */
+function probeStartCall(domains, attempts, timeout, fail) {
+	var ps = state.tests.probe;
 	ps.startBusy = true;
 	state.busy = true;
 	probeRenderProbeCard();
 	var args = [ 'probe', 'start' ];
 	domains.forEach(function(d) { args = args.concat([ '--domain', d ]); });
 	args = args.concat([ '--attempts', String(attempts), '--timeout', String(timeout) ]);
-	callCli(CLI, args).then(function(res) {
+	return callCli(CLI, args).then(function(res) {
 		ps.startBusy = false;
 		state.busy = false;
 		if (res && res.code != 0) {
 			/* the CLI's own reason (invalid domain, budget exceeded, a
 			 * job already running) - the first stderr line */
-			ps.error = (typeof res.stderr == 'string' && res.stderr.length)
-				? res.stderr.split('\n')[0].trim() : _('The check failed to start');
-			probeRenderProbeCard();
+			fail((typeof res.stderr == 'string' && res.stderr.length)
+				? res.stderr.split('\n')[0].trim() : _('The check failed to start'));
 			return;
 		}
 		ps.report = null;
@@ -1220,8 +1262,7 @@ function testsProbeStart(domainsOverride) {
 	}).catch(function() {
 		ps.startBusy = false;
 		state.busy = false;
-		ps.error = _('The check failed to start');
-		probeRenderProbeCard();
+		fail(_('The check failed to start'));
 	});
 }
 
@@ -1246,6 +1287,787 @@ function testsProbeCancel() {
 		ps.error = _('The check could not be cancelled');
 		probeRenderProbeCard();
 	});
+}
+
+/* ---------- fix wizard (#131, spike-96 design 5.3) ----------
+ * symptom + domain -> one-domain measurement (the #129 probe) -> the
+ * triage table (finding -> explanation -> actions) -> one-click STAGED
+ * fixes through the existing uci verbs (never a direct write: everything
+ * lands in the shared Review & Apply pipeline). The drawer lives on the
+ * Tests tab - that tab does not rebuild per poll tick, so the drawer
+ * inputs survive the 10 s status cycle (the #82 rule).
+ *
+ * Preconditions (the design): F2 - in the legacy mode (no profile
+ * sections, legacy engine.nfqws2_opt words) the first step adopts the
+ * legacy words into a profile (argv-neutral, no restart); F1 - the
+ * whitelist binding survives policies (the #125 catch-all), shipped. */
+
+/* the catalog symptoms (the wizard's own contract; the #128 library doc
+ * carries the same ids - its plain-language labels feed the candidates
+ * filter). `calls-voice` gets its honest explanation at pick time. */
+var WIZARD_SYMPTOMS = [
+	{ id: 'site-opens-nothing', label: 'A site does not open' },
+	{ id: 'opens-then-stalls', label: 'Opens, then stalls' },
+	{ id: 'quic-app', label: 'App or video (QUIC)' },
+	{ id: 'broke-after-antidpi', label: 'Broke after anti-DPI' },
+	{ id: 'calls-voice', label: 'Calls or voice (UDP)' }
+];
+
+/* the effective strategy key for the restart badge: profiles REPLACE the
+ * legacy engine.nfqws2_opt while any section exists (the CLI render
+ * contract) - with no sections the legacy words ARE the strategy, so the
+ * baseline and the current compare must both use the effective form
+ * (otherwise the F2 adopt would falsely badge a restart) */
+function wizardStrategyKeyNow(m) {
+	if (m.sections.length == 0)
+		return m.legacyWords.join('\u0001');
+	return profilesStrategyKey(m);
+}
+
+/* the argv keys BEFORE the wizard staged anything - captured at the first
+ * drawer render (buildTestsView), reset by the config-change cycle */
+function wizardBaseline() {
+	if (state.wizard.argvBefore == null)
+		state.wizard.argvBefore = {
+			strategy: wizardStrategyKeyNow(profilesModel()),
+			policies: policiesArgvKey(policiesModel())
+		};
+	return state.wizard.argvBefore;
+}
+
+function wizardOpen() {
+	if (state.wizard.open) {
+		if (state.activeTab == 'tests' && !state.busy)
+			renderTests();
+		return;
+	}
+	state.wizard.open = true;
+	profilesLibraryFetch(); /* the shared #128 fetch - candidates read it */
+	if (state.activeTab != 'tests')
+		switchTab('tests'); /* the tab render includes the drawer */
+	else if (!state.busy)
+		renderTests();
+}
+
+function wizardClose() {
+	state.wizard.open = false;
+	state.wizardHost = null;
+	if (state.activeTab == 'tests' && !state.busy)
+		renderTests();
+}
+
+/* the entry from the Strategy effectiveness row (the validation card on
+ * both the Overview and the Tests tab) */
+function wizardHeaderOpen() {
+	wizardOpen();
+}
+
+function wizardSetSymptom(id) {
+	state.wizard.symptom = id;
+	state.wizard.error = null;
+	wizardRender();
+}
+
+/* any unapplied staging makes "check again" stale - the CLI probe reads
+ * the COMMITTED configuration only, so a staged-but-unapplied fix would
+ * re-measure the old state and lie about its effect */
+function wizardStagedPending() {
+	return state.wizard.staged != null || state.domains.dirty ||
+		state.profiles.dirty || state.policies.dirty;
+}
+
+/* the honest apply badge: derived from the ACTUAL argv drift against the
+ * baseline (a profile/policy fix restarts the engine, a list-only fix
+ * applies via the hostlist reload) */
+function wizardBadge() {
+	if (state.wizard.staged == null && !state.domains.dirty &&
+		!state.profiles.dirty && !state.policies.dirty)
+		return null;
+	var sNow = wizardStrategyKeyNow(profilesModel());
+	var pNow = policiesArgvKey(policiesModel());
+	var before = wizardBaseline();
+	if (sNow != before.strategy || pNow != before.policies)
+		return chipEl({ cls: 'wg-ad-chip-warn', label: _('Apply restarts the engine'),
+			title: _('The staged fix changes the engine argv (a profile or a policy block) - the apply restarts the engine to take effect') });
+	return chipEl({ cls: 'wg-ad-chip-ok', label: _('Applies without an engine restart'),
+		title: _('The engine argv is unchanged by the staged fix: domain-list edits apply via the hostlist reload') });
+}
+
+/* the symptom chips row + the calls-voice immediate explanation */
+function wizardSymptomSection() {
+	var wrap = E('div', {});
+	wrap.appendChild(E('h4', {}, [ '1. ' + _('Symptom') ]));
+	var row = E('div', { 'class': 'wg-ad-formrow' });
+	WIZARD_SYMPTOMS.forEach(function(s) {
+		row.appendChild(E('button', {
+			'class': 'btn cbi-button' + ((state.wizard.symptom == s.id) ? ' wg-ad-modebtn-active' : ''),
+			'click': ui.createHandlerFn(null, function() { wizardSetSymptom(s.id); })
+		}, [ _(s.label) ]));
+	});
+	wrap.appendChild(row);
+	if (state.wizard.symptom == 'calls-voice')
+		wrap.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+			_('Calls and voice ride UDP ports outside the anti-DPI scope (the engine only sees TCP/UDP/QUIC port 443). The check can still measure a domain, but a voice fix usually lives in the app settings, not here.')
+		]));
+	return wrap;
+}
+
+/* the coverage precheck (`explain <host> --json`): a cheap CLI call that
+ * answers "is this domain under desync at all" - the triage needs it to
+ * tell "the strategy does not get through" from "the strategy never
+ * applies". A failure degrades honestly and never blocks the start. */
+function wizardExplain(domain) {
+	return callCli(CLI, [ 'explain', domain, '--json' ]).then(function(res) {
+		var doc = null;
+		if (res && res.code == 0 && typeof res.stdout == 'string' && res.stdout.length) {
+			try { doc = JSON.parse(res.stdout); } catch (e) {}
+		}
+		if (doc != null && doc.host == domain) {
+			state.wizard.explain = doc;
+			state.wizard.explainFor = domain;
+		}
+		else {
+			state.wizard.explain = null;
+			state.wizard.explainFor = domain;
+		}
+	}).catch(function() {
+		state.wizard.explain = null;
+		state.wizard.explainFor = domain;
+	});
+}
+
+/* Run check (and Check again): validate, run the coverage precheck, then
+ * start the one-domain measurement through the shared probe start */
+function wizardRunCheck() {
+	var w = state.wizard;
+	w.error = null;
+	var domain = String(w.input == null ? '' : w.input).replace(/^\s+|\s+$/g, '').toLowerCase();
+	if (w.symptom == null) {
+		w.error = _('Pick a symptom first.');
+		wizardRender();
+		return;
+	}
+	if (!domainIsValid(domain)) {
+		w.error = _('Enter a valid domain (for example example.org).');
+		wizardRender();
+		return;
+	}
+	if (probeRunning()) {
+		w.error = _('A check is already running - wait for it or cancel it first.');
+		wizardRender();
+		return;
+	}
+	w.domain = domain;
+	/* the CLI defaults (the advanced fields stay on the check card) */
+	wizardExplain(domain).then(function() {
+		/* the measured domain might have changed if the user re-ran
+		 * meanwhile - only start when it is still ours */
+		if (state.wizard.domain != domain)
+			return;
+		probeStartCall([ domain ], 2, 6, function(msg) {
+			state.wizard.error = msg;
+			wizardRender();
+		});
+	});
+}
+
+function wizardCheckAgain() {
+	var w = state.wizard;
+	if (wizardStagedPending()) {
+		/* the honest gate (rendered disabled too - this guards the
+		 * enabled-by-staleness race) */
+		w.error = _('Apply or discard the staged changes first - the check reads the committed configuration.');
+		wizardRender();
+		return;
+	}
+	w.error = null;
+	if (!domainIsValid(w.domain)) {
+		w.error = _('Enter a valid domain (for example example.org).');
+		wizardRender();
+		return;
+	}
+	if (probeRunning()) {
+		w.error = _('A check is already running - wait for it or cancel it first.');
+		wizardRender();
+		return;
+	}
+	wizardExplain(w.domain).then(function() {
+		if (state.wizard.domain != w.domain)
+			return;
+		probeStartCall([ w.domain ], 2, 6, function(msg) {
+			state.wizard.error = msg;
+			wizardRender();
+		});
+	});
+}
+
+/* the triage's result row: the wizard domain's row of the current report
+ * (the fast poll keeps it fresh; the status verdicts are the fallback
+ * when only the 10 s status document is around) */
+function wizardResultRow() {
+	var dom = state.wizard.domain;
+	if (!dom)
+		return null;
+	var ps = state.tests.probe;
+	var results = (ps.report != null && ps.report.results != null) ? ps.report.results : null;
+	if (results == null) {
+		var d = probeSurface().doc;
+		if (d != null && d.verdicts != null)
+			results = d.verdicts.map(function(v) {
+				return { domain: v.domain, verdict: v.verdict, reason: v.reason,
+					plain: null, desync: null, route: null };
+			});
+	}
+	if (results == null)
+		return null;
+	for (var i = 0; i < results.length; i++)
+		if (results[i].domain == dom && results[i].verdict != null)
+			return results[i];
+	return null;
+}
+
+/* the library candidates for the symptom: words-bearing entries whose
+ * use_when names the symptom, ordered gentle -> aggressive (risk) */
+function wizardCandidates() {
+	var lib = state.profiles.library;
+	if (!lib || lib.status != 'ok' || state.wizard.symptom == null)
+		return { status: (lib && lib.status) ? lib.status : 'unavailable', entries: [] };
+	var order = { low: 0, medium: 1, high: 2 };
+	var entries = (lib.doc.strategies || []).filter(function(e) {
+		return Array.isArray(e.words) && e.words.length &&
+			Array.isArray(e.use_when) && e.use_when.indexOf(state.wizard.symptom) >= 0;
+	});
+	entries.sort(function(a, b) {
+		var ra = (order[a.risk] != null) ? order[a.risk] : 3;
+		var rb = (order[b.risk] != null) ? order[b.risk] : 3;
+		return ra - rb;
+	});
+	return { status: 'ok', entries: entries };
+}
+
+/* the domain list that carries the domain for a profile/policy fix:
+ * reuse a list that already contains it, else stage a new one (the same
+ * staging verbs the Domain lists tab uses - never a direct write) */
+function wizardFixListSid(domain) {
+	var m = domainsModel();
+	var hit = null;
+	m.lists.forEach(function(l) {
+		if (hit == null && (l.domains || []).indexOf(domain) >= 0)
+			hit = l.sid;
+	});
+	if (hit != null)
+		return hit;
+	var label = _('Fix: %s').format(domain);
+	var sid = domainsSlug(label);
+	uci.add('wanguard-antidpi', 'domainlist', sid);
+	uci.set('wanguard-antidpi', sid, 'name', label);
+	uci.set('wanguard-antidpi', sid, 'domains', [ domain ]);
+	domainsMarkDirty();
+	return sid;
+}
+
+/* the profile protocol tokens from the entry words (the engine truth):
+ * --filter-tcp= -> tcp, --filter-udp= -> quic (the POLICY_PROTOS tokens) */
+function wizardProtoTokens(words) {
+	var out = [];
+	(words || []).forEach(function(w) {
+		if (String(w).indexOf('--filter-tcp=') == 0 && out.indexOf('tcp') < 0)
+			out.push('tcp');
+		if (String(w).indexOf('--filter-udp=') == 0 && out.indexOf('quic') < 0)
+			out.push('quic');
+	});
+	return out.sort();
+}
+
+/* the candidate fix: profile from the library entry + policy on a list
+ * with the domain. Other domains keep their current strategy (a new
+ * first-match block scoped to the new list). */
+function wizardFixApply(entry) {
+	var w = state.wizard;
+	if (!entry || !Array.isArray(entry.words) || !entry.words.length || !w.domain)
+		return;
+	var listSid = wizardFixListSid(w.domain);
+	var label = entry.label || entry.id;
+	var polLabel = _('Fix: %s').format(w.domain);
+	/* the priority BEFORE the add: a freshly added section carries no
+	 * priority option yet and would read as the 100 default */
+	var polPriority = String(policiesNextPriority(policiesModel()));
+	var profSid = profilesSlug(label);
+	uci.add('wanguard-antidpi', 'profile', profSid);
+	uci.set('wanguard-antidpi', profSid, 'name', label);
+	uci.set('wanguard-antidpi', profSid, 'strategy_words', entry.words.slice());
+	var tokens = wizardProtoTokens(entry.words);
+	if (tokens.length)
+		uci.set('wanguard-antidpi', profSid, 'proto', tokens.join(' '));
+	uci.set('wanguard-antidpi', profSid, 'enabled', '1');
+	uci.set('wanguard-antidpi', profSid, 'preset', entry.id);
+	uci.set('wanguard-antidpi', profSid, 'note', _('Created by the fix wizard'));
+	var polSid = policiesSlug(polLabel);
+	uci.add('wanguard-antidpi', 'policy', polSid);
+	uci.set('wanguard-antidpi', polSid, 'name', polLabel);
+	uci.set('wanguard-antidpi', polSid, 'priority', polPriority);
+	uci.set('wanguard-antidpi', polSid, 'domainlist', listSid);
+	uci.set('wanguard-antidpi', polSid, 'proto', tokens.length ? tokens.join(' ') : 'tcp');
+	uci.set('wanguard-antidpi', polSid, 'action', 'strategy');
+	uci.set('wanguard-antidpi', polSid, 'profile', profSid);
+	uci.set('wanguard-antidpi', polSid, 'enabled', '1');
+	profilesMarkDirty();
+	policiesMarkDirty();
+	state.wizard.staged = { kind: 'profile-policy',
+		label: '%s + %s'.format(label, polLabel) };
+	wizardRender();
+}
+
+/* the bypass fix: a list with the domain + a bypass policy (the domain
+ * passes unmodified; everything else keeps the strategy) */
+function wizardFixBypass() {
+	var w = state.wizard;
+	if (!w.domain)
+		return;
+	var listSid = wizardFixListSid(w.domain);
+	var polLabel = _('Bypass: %s').format(w.domain);
+	var polPriority = String(policiesNextPriority(policiesModel()));
+	var polSid = policiesSlug(polLabel);
+	uci.add('wanguard-antidpi', 'policy', polSid);
+	uci.set('wanguard-antidpi', polSid, 'name', polLabel);
+	uci.set('wanguard-antidpi', polSid, 'priority', polPriority);
+	uci.set('wanguard-antidpi', polSid, 'domainlist', listSid);
+	uci.set('wanguard-antidpi', polSid, 'proto', POLICY_PROTOS.slice().sort().join(' '));
+	uci.set('wanguard-antidpi', polSid, 'action', 'bypass');
+	uci.set('wanguard-antidpi', polSid, 'enabled', '1');
+	policiesMarkDirty();
+	state.wizard.staged = { kind: 'bypass', label: polLabel };
+	wizardRender();
+}
+
+/* the not-in-scope fix: stage the domain into the chosen list (the
+ * legacy whitelist or any domainlist - in whitelist mode the merged
+ * hostlist reads them all, the #82 union) */
+function wizardAddToList(sid) {
+	var w = state.wizard;
+	var domain = w.domain;
+	if (!domain || !sid)
+		return;
+	if (sid == 'whitelist') {
+		if (!uci.get('wanguard-antidpi', 'whitelist'))
+			uci.add('wanguard-antidpi', 'whitelist', 'whitelist');
+	}
+	var next = (function(v) { return (Array.isArray(v) ? v : []).slice(); })(
+		uci.get('wanguard-antidpi', sid, 'domains'));
+	if (next.indexOf(domain) < 0)
+		next.push(domain);
+	uci.set('wanguard-antidpi', sid, 'domains', next);
+	domainsMarkDirty();
+	var label = sid;
+	domainsModel().lists.concat([ domainsModel().legacy ]).forEach(function(l) {
+		if (l.sid == sid)
+			label = l.label;
+	});
+	state.wizard.staged = { kind: 'list', label: '%s -> %s'.format(domain, label) };
+	wizardRender();
+}
+
+/* the F2 precondition: the same staging as the Profiles tab's adopt
+ * button, wizard-owned render (the tab button calls renderProfiles which
+ * would wipe THIS tab's body - the drawer stages itself and re-renders) */
+function wizardAdoptLegacy() {
+	var m = profilesModel();
+	if (!m.legacyWords.length || m.sections.length)
+		return;
+	var sid = profilesSlug(_('Adopted legacy'));
+	uci.add('wanguard-antidpi', 'profile', sid);
+	uci.set('wanguard-antidpi', sid, 'name', _('Adopted legacy'));
+	uci.set('wanguard-antidpi', sid, 'strategy_words', m.legacyWords.slice());
+	var proto = [];
+	m.legacyWords.forEach(function(w) {
+		if (w.indexOf('--filter-tcp=') == 0 && proto.indexOf('tcp') < 0)
+			proto.push('tcp');
+		if (w.indexOf('--filter-udp=') == 0 && proto.indexOf('quic') < 0)
+			proto.push('quic');
+	});
+	if (proto.length)
+		uci.set('wanguard-antidpi', sid, 'proto', proto.join(' '));
+	uci.set('wanguard-antidpi', sid, 'enabled', '1');
+	profilesMarkDirty();
+	state.wizard.staged = { kind: 'adopt', label: _('Legacy strategy adopted into a profile') };
+	wizardRender();
+}
+
+/* the "add to list" targets: the legacy whitelist (when enabled) plus
+ * every domainlist - in whitelist mode the merged hostlist reads them
+ * all, so any target makes the domain covered */
+function wizardTargets() {
+	var m = domainsModel();
+	var out = [];
+	if (m.enabled)
+		out.push({ sid: 'whitelist', label: m.legacy.label });
+	m.lists.forEach(function(l) {
+		out.push({ sid: l.sid, label: l.label });
+	});
+	return out;
+}
+
+/* the triage block: finding -> explanation -> actions (the DESIGN 5.3
+ * table over the probe verdict + the coverage precheck). Every "this is
+ * not anti-DPI" outcome is honest about it and offers no fix here. */
+function wizardTriage(row) {
+	var w = state.wizard;
+	var wrap = E('div', {});
+	var verdict = row.verdict;
+	var chip = chipEl({ cls: probeVerdictChipCls(verdict), label: probeVerdictLabel(verdict) });
+	wrap.appendChild(E('div', { 'class': 'wg-ad-chips' }, [
+		E('strong', {}, [ _('Finding') ]), chip
+	]));
+	var explain = (w.explainFor == w.domain) ? w.explain : null;
+	var covered = (explain != null) ? explain.covered : null;
+	var bypassOwned = (explain != null && explain.policy != null && explain.policy.action == 'bypass');
+
+	if (verdict == 'helps') {
+		wrap.appendChild(E('p', {}, [ _('The current strategy already gets through to this domain - nothing to fix here.') ]));
+	}
+	else if (verdict == 'not_needed') {
+		wrap.appendChild(E('p', {}, [ _('The domain answers fine without the strategy - there is nothing for anti-DPI to fix.') ]));
+	}
+	else if (verdict == 'not_applicable') {
+		var cls = (row.plain != null) ? row.plain.class : null;
+		if (cls == 'dns_block')
+			wrap.appendChild(E('p', {}, [
+				_('The name is blocked at the DNS layer (it resolves to a blocked or null address) - this is not an anti-DPI question. DNS filtering is fixed in your DNS filter dashboard, not here.')
+			]));
+		else if (cls == 'tcp_unreachable')
+			wrap.appendChild(E('p', {}, [
+				_('The server does not answer at the address level (the path drops it before TLS) - an address-level block. Anti-DPI cannot help; such destinations need a tunnel or proxy exit.')
+			]));
+		else
+			wrap.appendChild(E('p', {}, [
+				_('The failure sits below the anti-DPI layer (%s) - not an anti-DPI question.').format(cls || '?')
+			]));
+	}
+	else if (verdict == 'inconclusive') {
+		wrap.appendChild(E('p', {}, [ _('The measurement could not answer: %s').format(row.reason || _('unknown reason')) ]));
+	}
+	else if (verdict == 'breaks') {
+		wrap.appendChild(E('p', {}, [
+			_('The domain works without the strategy but breaks with it - this domain must skip the desync.')
+		]));
+	}
+	else if (verdict == 'no_effect') {
+		if (bypassOwned) {
+			wrap.appendChild(E('p', {}, [
+				_('A bypass policy already passes this domain unmodified - the strategy never applies to it. Remove or reorder the bypass on the Policies tab to let the strategy try.')
+			]));
+		}
+		else if (covered == false) {
+			var hasStrategy = (profilesModel().sections.length > 0 ||
+				profilesModel().legacyWords.length > 0);
+			if (hasStrategy) {
+				wrap.appendChild(E('p', {}, [
+					_('The domain is outside the desync scope - the strategy never applies to it. Add it to a list and check again: the current strategy may already get through.')
+				]));
+			}
+			else {
+				wrap.appendChild(E('p', {}, [
+					_('Blocked without the strategy, and no strategy is configured to get through - pick one from the library below.')
+				]));
+			}
+		}
+		else {
+			wrap.appendChild(E('p', {}, [
+				_('Blocked without the strategy and still blocked with it - the current strategy does not get through to this domain.')
+			]));
+		}
+	}
+	return wrap;
+}
+
+/* the fix actions for the triage (the actions row under the explanation):
+ * only staging verbs + check again; honest per the verdict */
+function wizardTriageActions(row) {
+	var w = state.wizard;
+	var wrap = E('div', {});
+	var explain = (w.explainFor == w.domain) ? w.explain : null;
+	var covered = (explain != null) ? explain.covered : null;
+	var bypassOwned = (explain != null && explain.policy != null && explain.policy.action == 'bypass');
+	var verdict = row.verdict;
+
+	if (verdict == 'no_effect' && !bypassOwned && covered == false &&
+		(profilesModel().sections.length > 0 || profilesModel().legacyWords.length > 0)) {
+		/* the not-in-scope fix: target select + add */
+		var targets = wizardTargets();
+		if (targets.length) {
+			var sel = E('select', {
+				'class': 'wg-ad-search',
+				'change': function(ev) { /* the pick rides the button */ }
+			});
+			targets.forEach(function(t) {
+				var o = E('option', { 'value': t.sid }, [ t.label ]);
+				sel.appendChild(o);
+			});
+			wrap.appendChild(E('div', { 'class': 'wg-ad-formrow' }, [
+				sel,
+				E('button', {
+					'class': 'btn cbi-button cbi-button-action',
+					'click': ui.createHandlerFn(null, function() {
+						wizardAddToList(sel.value || (targets[0] ? targets[0].sid : null));
+					})
+				}, [ _('Add %s to the list').format(w.domain) ])
+			]));
+			wrap.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+				_('The staged edit applies via the hostlist reload - then check again below.')
+			]));
+		}
+	}
+
+	if (verdict == 'no_effect' && !bypassOwned &&
+		!(covered == false && (profilesModel().sections.length > 0 ||
+			profilesModel().legacyWords.length > 0))) {
+		/* the strategy candidates (covered, or nothing desyncs at all) */
+		var cands = wizardCandidates();
+		wrap.appendChild(E('h4', {}, [ _('Suggested fix') ]));
+		wrap.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+			_('Using a candidate creates a profile from the library entry and a policy for a list with %s. Other domains keep their current strategy.').format(w.domain)
+		]));
+		if (cands.status == 'loading') {
+			wrap.appendChild(E('p', { 'class': 'wg-ad-hint' }, [ _('Loading the strategy library…') ]));
+		}
+		else if (cands.status != 'ok') {
+			wrap.appendChild(chipEl({ cls: 'wg-ad-chip-warn',
+				label: _('Library unavailable - update the package'),
+				title: _('the presets surface did not answer with a catalog - pick a strategy on the Profiles tab') }));
+		}
+		else if (!cands.entries.length) {
+			wrap.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+				_('No library entries match this symptom - pick a strategy on the Profiles tab.')
+			]));
+		}
+		else {
+			cands.entries.forEach(function(entry) {
+				var card = E('div', { 'class': 'wg-ad-panel wg-ad-libcard' });
+				var head = E('div', { 'class': 'wg-ad-chips' }, [
+					E('strong', {}, [ entry.title || entry.label ])
+				]);
+				head.appendChild(chipEl({ cls: 'wg-ad-chip-muted',
+					label: (entry.proto == 'quic') ? 'QUIC' : 'TCP' }));
+				head.appendChild(chipEl({
+					cls: (entry.risk == 'low') ? 'wg-ad-chip-ok' : 'wg-ad-chip-warn',
+					label: _('risk: %s').format(entry.risk || '?') }));
+				card.appendChild(head);
+				card.appendChild(E('p', {}, [ entry.summary || '' ]));
+				var strip = E('div', { 'class': 'wg-ad-chips' });
+				entry.words.forEach(function(word) {
+					strip.appendChild(E('span', { 'class': 'wg-ad-chip wg-ad-word' }, [ word ]));
+				});
+				card.appendChild(strip);
+				card.appendChild(E('div', { 'class': 'wg-ad-actions' }, [
+					E('button', {
+						'class': 'btn cbi-button cbi-button-action',
+						'title': entry.words.join('\n'),
+						'click': ui.createHandlerFn(null, function() { wizardFixApply(entry); })
+					}, [ _('Use') ])
+				]));
+				wrap.appendChild(card);
+			});
+			wrap.appendChild(E('div', { 'class': 'wg-ad-actions' }, [
+				E('button', {
+					'class': 'btn cbi-button',
+					'title': _('The measurement says the plain path fails too - a bypass passes unmodified and would keep failing; use it only if the strategy interferes intermittently'),
+					'click': ui.createHandlerFn(null, wizardFixBypass)
+				}, [ _('Create a bypass policy instead') ])
+			]));
+		}
+	}
+
+	if (verdict == 'breaks') {
+		wrap.appendChild(E('div', { 'class': 'wg-ad-actions' }, [
+			E('button', {
+				'class': 'btn cbi-button cbi-button-action',
+				'click': ui.createHandlerFn(null, wizardFixBypass)
+			}, [ _('Create a bypass policy') ])
+		]));
+		wrap.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+			_('Creates a list with %s and a bypass policy - the domain passes unmodified, everything else keeps the strategy.').format(w.domain)
+		]));
+	}
+
+	/* check again (gated honestly while staging is unapplied) */
+	var pending = wizardStagedPending();
+	var again = E('div', { 'class': 'wg-ad-actions' }, [
+		E('button', {
+			'class': 'btn cbi-button',
+			'click': ui.createHandlerFn(null, wizardCheckAgain),
+			'disabled': pending ? '' : null
+		}, [ _('Check again') ])
+	]);
+	wrap.appendChild(again);
+	if (pending)
+		wrap.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+			_('Apply or discard the staged changes first - the check reads the committed configuration.')
+		]));
+	return wrap;
+}
+
+/* the drawer: the wizard panel (or the F2 adopt step in the legacy mode) */
+function wizardPanel(loadError) {
+	var w = state.wizard;
+	var card = E('div', { 'class': 'wg-ad-editor' }, [
+		E('h3', {}, [ _("What doesn't work?"), ' ',
+			E('button', {
+				'class': 'wg-ad-copy',
+				'title': _('Close the fix wizard'),
+				'click': ui.createHandlerFn(null, wizardClose)
+			}, [ '\u00d7' ]) ])
+	]);
+	if (loadError != null) {
+		card.appendChild(E('div', { 'class': 'alert-message warning' }, [
+			E('p', {}, [ _('The configuration could not be read (%s).')
+				.format((loadError && loadError.message) || 'error') ])
+		]));
+		return card;
+	}
+	card.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+		_('Pick a symptom and the domain - the check measures plain vs the current strategy and stages a fix; nothing is applied without Review & Apply.')
+	]));
+
+	/* F2: the legacy mode gates the whole wizard - the fixes manage
+	 * strategies as profiles */
+	var pm = profilesModel();
+	if (pm.sections.length == 0 && pm.legacyWords.length > 0) {
+		var adopt = E('div', {});
+		adopt.appendChild(E('h4', {}, [ _('Legacy strategy detected') ]));
+		adopt.appendChild(E('p', {}, [
+			_('The current strategy is stored in the legacy format (engine.nfqws2_opt). The fix wizard manages strategies as profiles - adopt it first: the same words, no engine restart.')
+		]));
+		var arow = E('div', { 'class': 'wg-ad-actions' });
+		arow.appendChild(E('button', {
+			'class': 'btn cbi-button cbi-button-action',
+			'click': ui.createHandlerFn(null, wizardAdoptLegacy)
+		}, [ _('Adopt into a profile') ]));
+		adopt.appendChild(arow);
+		card.appendChild(adopt);
+		var badge0 = wizardBadge();
+		if (badge0 != null)
+			card.appendChild(badge0);
+		var foot0 = E('div', { 'class': 'wg-ad-actions' }, [
+			E('button', {
+				'class': 'btn cbi-button',
+				'click': ui.createHandlerFn(null, wizardClose)
+			}, [ _('Close') ])
+		]);
+		card.appendChild(foot0);
+		return card;
+	}
+
+	/* step 1: symptom */
+	card.appendChild(wizardSymptomSection());
+
+	/* step 2: the domain input + run */
+	var domInput = E('input', {
+		'class': 'wg-ad-search', 'type': 'text', 'list': 'wg-ad-wizard-domains',
+		'placeholder': _('Domain to fix'),
+		'value': w.input,
+		'disabled': probeRunning() ? '' : null,
+		'input': function(ev) { w.input = ev.target.value; w.error = null; },
+		'change': function(ev) { w.input = ev.target.value; w.error = null; }
+	});
+	card.appendChild(E('div', {}, [
+		E('h4', {}, [ '2. ' + _('Domain') ]),
+		E('div', { 'class': 'wg-ad-formrow' }, [
+			domInput,
+			E('datalist', { 'id': 'wg-ad-wizard-domains' },
+				probeSuggestionDomains().map(function(dm) {
+					return E('option', { 'value': dm });
+				})),
+			E('button', {
+				'class': 'btn cbi-button cbi-button-action',
+				'click': ui.createHandlerFn(null, function() {
+					try {
+						wizardRunCheck();
+					}
+					catch (e) {
+						state.wizard.error = 'start failed: ' +
+							((e && e.message) ? e.message : String(e));
+						wizardRender();
+					}
+				}),
+				'disabled': probeRunning() ? '' : null
+			}, [ _('Run check') ])
+		])
+	]));
+
+	if (w.error != null)
+		card.appendChild(E('p', { 'class': 'wg-ad-error' }, [ w.error ]));
+
+	/* progress while the job runs */
+	if (probeRunning()) {
+		var p = (state.tests.probe.report != null &&
+			state.tests.probe.report.state == 'running' &&
+			state.tests.probe.report.results != null)
+			? state.tests.probe.report.results.length : null;
+		card.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+			_('Running the check for %s%s - the report refreshes every 2 s while the job runs.')
+				.format(w.domain || w.input, (p != null) ? ' (' + p + ' done)' : '')
+		]));
+	}
+
+	/* step 3: the result + triage */
+	var row = wizardResultRow();
+	if (row != null) {
+		card.appendChild(E('h4', {}, [ '3. ' + _('Result') ]));
+		var table = E('table', { 'class': 'wg-ad-table' });
+		table.appendChild(E('tr', {}, [
+			E('th', {}, [ _('Domain') ]),
+			E('th', {}, [ _('Without the strategy') ]),
+			E('th', {}, [ _('With the current strategy') ]),
+			E('th', {}, [ _('Route') ]),
+			E('th', {}, [ _('Verdict') ])
+		]));
+		table.appendChild(E('tr', {}, [
+			E('td', {}, [ row.domain ]),
+			E('td', { 'class': 'wg-ad-check-muted',
+				'title': (row.plain && row.plain.detail) || '' },
+				[ probeLegLabel(row.plain) ]),
+			E('td', { 'class': 'wg-ad-check-muted',
+				'title': (row.desync && row.desync.detail) || '' },
+				[ probeLegLabel(row.desync) ]),
+			E('td', { 'title': (row.route && row.route.detail) || '' },
+				[ probeRouteLabel(row.route) ]),
+			E('td', { 'title': row.reason || '' }, [ probeVerdictLabel(row.verdict) ])
+		]));
+		card.appendChild(table);
+		card.appendChild(wizardTriage(row));
+		card.appendChild(wizardTriageActions(row));
+		card.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+			_('The verdict is valid for the strategy that was live during the check.')
+		]));
+	}
+
+	/* the staged summary + the honest badge */
+	var badge = wizardBadge();
+	if (badge != null) {
+		var line = E('div', { 'class': 'wg-ad-chips' }, [ badge ]);
+		if (w.staged != null)
+			line.appendChild(chipEl({ cls: 'wg-ad-chip-muted', label: _('Staged: %s').format(w.staged.label) }));
+		card.appendChild(line);
+	}
+
+	/* footer: apply through the shared pipeline (never a direct write) */
+	var anyDirty = state.domains.dirty || state.profiles.dirty || state.policies.dirty;
+	card.appendChild(E('div', { 'class': 'wg-ad-actions' }, [
+		E('button', {
+			'class': 'btn cbi-button cbi-button-action',
+			'click': ui.createHandlerFn(null, function() { reviewApply(); }),
+			'disabled': (!anyDirty || state.applyBusy) ? '' : null
+		}, [ _('Apply fix') ]),
+		E('button', {
+			'class': 'btn cbi-button',
+			'click': ui.createHandlerFn(null, wizardClose)
+		}, [ _('Close') ])
+	]));
+	if (anyDirty)
+		card.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+			_('Review & Apply commits the staged fix through the shared pipeline.')
+		]));
+	return card;
 }
 
 /* ---------- overview: validation card (#81) ---------- */
@@ -1324,6 +2146,10 @@ function buildValidationCard() {
 		card.appendChild(E('p', { 'class': 'wg-ad-hint' }, [ _('Not run yet.') ]));
 
 	card.appendChild(E('div', { 'class': 'wg-ad-actions' }, [
+		E('button', {
+			'class': 'btn cbi-button',
+			'click': ui.createHandlerFn(null, wizardHeaderOpen)
+		}, [ _("What doesn't work?") ]),
 		E('button', {
 			'class': 'btn cbi-button',
 			'click': ui.createHandlerFn(null, runChecks),
@@ -3038,6 +3864,11 @@ function profilesLibraryFetch() {
 	}).then(function() {
 		if (state.activeTab == 'profiles' && state.bodyNode)
 			renderProfiles();
+		/* the fix wizard (#131) reads the same catalog - patch its drawer
+		 * instead of a full rebuild (the drawer inputs must survive) */
+		else if (state.wizard != null && state.wizard.open &&
+			state.activeTab == 'tests')
+			wizardRender();
 	});
 }
 
@@ -5096,6 +5927,19 @@ function testsDebugCard(loadError) {
 }
 
 function buildTestsView(node, loadError) {
+	/* the fix wizard drawer (#131): opened from the Strategy effectiveness
+	 * row (the validation card on either tab). It lives HERE - this tab
+	 * does not rebuild per poll tick, so the drawer inputs survive (the
+	 * #82 rule); the probe poll patches its holder like the card's. */
+	if (state.wizard.open) {
+		wizardBaseline();
+		var wizHost = E([]);
+		state.wizardHost = wizHost;
+		wizHost.appendChild(wizardPanel(loadError));
+		node.appendChild(wizHost);
+	}
+	else
+		state.wizardHost = null;
 	/* the counters holder - patched per tick (testsUpdateCounters) */
 	var countersHost = E([]);
 	state.tests.countersHost = countersHost;
@@ -5151,11 +5995,21 @@ function renderTests() {
 }
 
 /* after the shared pipeline committed (or the deltas were reverted), the
- * debug toggle restarts from the committed truth */
+ * debug toggle restarts from the committed truth; the wizard drops its
+ * staged-fix summary, the badge baseline AND the coverage precheck (the
+ * committed configuration changed underneath it - a stale covered-flag
+ * would point the triage the wrong way) */
 function testsAfterConfigChange() {
 	state.tests.origDebug = null;
+	if (state.wizard != null) {
+		state.wizard.staged = null;
+		state.wizard.argvBefore = null;
+		state.wizard.explain = null;
+		state.wizard.explainFor = null;
+	}
 	state.tests.countersHost = null;
 	state.tests.probeHost = null;
+	state.wizardHost = null;
 	if (state.activeTab == 'tests')
 		renderTests();
 }

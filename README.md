@@ -156,7 +156,7 @@ The feed ships `luci-app-wanguard-antidpi`, a single page under
 | Domain lists | the SNI lists policies match on, and the desync mode (blanket / whitelist) |
 | Sources | the forward-source scope (issue #102): LAN CIDR groups opt their forward traffic into the queue, read-only auto group marks, live per-source counters |
 | Tunnel protection | the exclusion set - static pins, updater hosts, refresh/expiry intervals: what the nft table and the engine never desynchronize |
-| Tests & Logs | the domain check (`Check a domain`, issue #130: measure plain vs the current strategy for one of your domains, with a verdict and triage actions), queue counters with a per-tick delta, `apply --check` validation with the Strategy effectiveness row, the engine verbose-logging toggle, a filtered syslog tail |
+| Tests & Logs | the domain check (`Check a domain`, issue #130: measure plain vs the current strategy for one of your domains, with a verdict and triage actions), the fix wizard (`What doesn't work?`, issue #131: symptom + domain -> measurement -> triage -> one-click staged fixes), queue counters with a per-tick delta, `apply --check` validation with the Strategy effectiveness row, the engine verbose-logging toggle, a filtered syslog tail |
 
 Everything on the page reads from ONE `wanguard-antidpi status --json`
 call per refresh; the heavier probes (`apply --check`, `apply`, the log
@@ -697,7 +697,26 @@ Rules of the road:
   the current strategy (the strategy changed after the run), not
   testable on this device (with the reason), plus the live
   running/interrupted/cancelled states; a verdict banner never hides a
-  stale strategy.
+  stale strategy. The fix wizard (issue #131) rides the same measurement:
+  the "What doesn't work?" entry on the Strategy effectiveness row opens
+  a drawer on the Tests tab - pick one of the five catalog symptoms (the
+  calls-voice symptom explains itself: voice rides UDP ports outside the
+  443 scope), enter the domain, and the wizard runs the coverage
+  precheck (`explain`) plus the one-domain check, then reads the verdict
+  into a triage: helps / not needed -> nothing to fix; no_effect inside
+  the scope -> strategy-library candidates filtered by the symptom
+  (gentle to aggressive), each staging a profile from the entry + a
+  policy on a list with the domain; no_effect outside the scope -> add
+  the domain to a list first and check again; breaks -> a bypass policy
+  for the domain; dns_block / tcp_unreachable -> the honest "not an
+  anti-DPI" answer (the DNS filter dashboard, or a tunnel exit for
+  address-level blocks); a bypass policy already owning the domain is
+  named instead of guessed at. Every fix stages through the shared uci
+  pipeline (Review & Apply with the honest restart badge); "Check
+  again" is gated until the staging is applied - the check reads the
+  committed configuration. In the legacy mode (no profile sections) the
+  wizard starts with the "Adopt into a profile" step (the same words,
+  argv-neutral - no engine restart).
 - **engine debug logging**: `uci set wanguard-antidpi.engine.debug='1'; uci
   commit wanguard-antidpi; /etc/init.d/wanguard-antidpi restart` - nfqws2
   then runs with `--debug=1` and logs per-packet verdicts to syslog

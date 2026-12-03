@@ -3357,6 +3357,553 @@ suite('#130 domain check: card, progress, verdict, validation line, warnings, de
 	CHECK_WARNINGS = null;
 });
 
+/* ==================== #131: fix wizard (UX2-5) ==================== */
+
+/* the catalog the wizard's candidates read (schema 1, the same shape the
+ * presets CLI ships; the ids mirror the five WIZARD_SYMPTOMS) */
+const WIZ_LIB_OK = (strategies) => JSON.stringify({
+	schema: 1,
+	symptoms: [
+		{ id: 'site-opens-nothing', label: 'A site or app does not open at all' },
+		{ id: 'opens-then-stalls', label: 'It opens, then stalls or drops' },
+		{ id: 'quic-app', label: 'An app or video fails (QUIC/UDP)' },
+		{ id: 'broke-after-antidpi', label: 'It broke after anti-DPI was switched on' },
+		{ id: 'calls-voice', label: 'Calls or voice (UDP outside 443)' }
+	],
+	strategies: strategies
+});
+const WIZ_ENTRIES = [
+	{ id: 'tls-split', label: 'TLS over TCP (generic)', title: 'Split the TLS hello',
+		family: 'split', proto: 'tcp', risk: 'low',
+		use_when: ['site-opens-nothing', 'opens-then-stalls'],
+		summary: 'Cuts the hello into segments.',
+		words: ['--filter-tcp=443', '--payload=tls_client_hello', '--lua-desync=multisplit:pos=midsld'] },
+	{ id: 'tls-disorder', label: 'TLS out of order', title: 'Send the hello out of order',
+		family: 'disorder', proto: 'tcp', risk: 'medium', use_when: ['site-opens-nothing'],
+		summary: 'Reorders the hello segments.',
+		words: ['--filter-tcp=443', '--payload=tls_client_hello', '--lua-desync=multidisorder:pos=midsld'] },
+	{ id: 'quic-fake', label: 'QUIC fake', title: 'Fake QUIC initials',
+		family: 'fake', proto: 'quic', risk: 'low', use_when: ['quic-app'],
+		summary: 'Decoy initials for QUIC.',
+		words: ['--filter-udp=443', '--payload=quic_initial', '--lua-desync=fake:blob=fake_default_quic:repeats=6'] },
+	{ id: 'fake', label: 'Fake packets (TCP family)', title: 'Send decoys',
+		family: 'fake', proto: 'tcp', risk: 'medium', use_when: ['site-opens-nothing'],
+		summary: 'Description only - no usable words shipped.', words: null }
+];
+
+suite('#131 fix wizard: symptom -> measurement -> triage -> staged fixes', async () => {
+	/* the committed world: post-adopt (a profile + a policy exist), the
+	 * blanket mode (whitelist disabled), one domainlist with hosts */
+	const EXTRAS = {
+		prof_main: { '.type': 'profile', name: 'Main', proto: 'tcp',
+			strategy_words: [ '--filter-tcp=443', '--payload=tls_client_hello',
+				'--lua-desync=multisplit:pos=midsld' ],
+			enabled: '1', color: 'gray' },
+		pol_main: { '.type': 'policy', name: 'Main', priority: '10',
+			domainlist: 'list_media', proto: 'tcp quic', action: 'strategy',
+			profile: 'prof_main', enabled: '1' }
+	};
+
+	let REPORT = { schema: 1, state: 'idle' };
+	let PROBE_KEY = { state: 'idle', tested_at: null, verdicts: null, progress: null, strategy_current: null };
+	let EXPLAIN = { covered: true, source: 'catch-all', policy: null, note: 'blanket mode' };
+	let EXPLAIN_CALLED = 0;
+	let LAST_START_ARGS = null;
+
+	SERVER = freshServer(EXTRAS);
+	UCI = makeUci(SERVER);
+
+	RPC.routes['file.exec'] = (cmd, params) => {
+		const sub = (params && params[0]) || '';
+		if (sub === 'status')
+			return Promise.resolve({ code: 0, stdout: STATUS({
+				engine: { pid: '9', version: 'nfqws2 v1.0.8', profiles: 1, policies: 1,
+					hostlists: [], running_argv: [ 'nfqws2' ] },
+				probe: PROBE_KEY
+			}), stderr: '' });
+		if (sub === 'engine-cmdline')
+			return Promise.resolve({ code: 0, stdout: BASE_CMDLINE, stderr: '' });
+		if (sub === 'presets')
+			return Promise.resolve({ code: 0, stdout: WIZ_LIB_OK(WIZ_ENTRIES), stderr: '' });
+		if (sub === 'explain') {
+			EXPLAIN_CALLED++;
+			return Promise.resolve({ code: 0,
+				stdout: JSON.stringify(Object.assign({ host: params[1] }, EXPLAIN, { host: params[1] })),
+				stderr: '' });
+		}
+		if (sub === 'probe' && params[1] === 'report')
+			return Promise.resolve({ code: 0, stdout: JSON.stringify(REPORT), stderr: '' });
+		if (sub === 'probe' && params[1] === 'start') {
+			LAST_START_ARGS = params.slice();
+			const dom = params[params.indexOf('--domain') + 1];
+			REPORT = { schema: 1, state: 'running', pid: 42, started_at: 1000, finished_at: null,
+				domains: [dom], attempts: 2, timeout: 6,
+				strategy_argv: ['--filter-tcp=443'], warnings: [], results: [], error: null };
+			PROBE_KEY = { state: 'running', tested_at: 1000, verdicts: null,
+				progress: { done: 0, total: 1 }, strategy_current: null };
+			return Promise.resolve({ code: 0, stdout: 'probe started: 1 domain(s)\n', stderr: '' });
+		}
+		if (sub === 'probe' && params[1] === 'cancel') {
+			REPORT = Object.assign({}, REPORT, { state: 'cancelled', finished_at: 1100 });
+			PROBE_KEY = { state: 'cancelled', tested_at: 1000, verdicts: null, progress: null, strategy_current: null };
+			return Promise.resolve({ code: 0, stdout: 'probe: cancelled (pid 42)\n', stderr: '' });
+		}
+		if (sub === 'apply' && params.indexOf('--check') >= 0)
+			return Promise.resolve({ code: 0, stdout: JSON.stringify({ ok: true, checks: {}, warnings: [] }), stderr: '' });
+		if (sub === 'apply')
+			return Promise.resolve({ code: 0, stdout: APPLY_OK_STEPS, stderr: '' });
+		return Promise.resolve({ code: 2, stdout: '', stderr: 'unexpected: ' + params.join(' ') });
+	};
+	RPC.routes['uci.revert'] = (conf) => { RPC._reverted = conf; return Promise.resolve({ code: 0 }); };
+
+	ad = loadCore();
+	v = loadView(ad);
+	await v.load();
+	v.render();
+	await ad.refresh(); ad.update();
+
+	async function gotoTests() {
+		await ad.refresh();
+		ad.state.activeTab = 'tests';
+		ad.renderBody();
+		await tick(); await tick(); await tick(); await tick();
+	}
+	async function drainDone(testedAt) {
+		/* drive the armed fast poll once with a finished report - the tick
+		 * stops the poll and rebuilds the tab (the drawer included) */
+		const entry = poll._intervals.find((p) => p[1] === 2) || null;
+		ok('wizard: the fast poll rides the wizard run', entry != null);
+		if (!entry) return;
+		await entry[0]();
+		await tick(); await tick(); await tick(); await tick();
+	}
+
+	/* -- A. the entry + the drawer skeleton -- */
+	ok('overview: the wizard entry button on the validation card',
+		btn("What doesn't work?") != null);
+	click(btn("What doesn't work?"));
+	await tick(); await tick(); await tick(); await tick();
+	ok('entry: switches to Tests and opens the drawer',
+		ad.state.activeTab === 'tests' && ad.state.wizard.open &&
+		texts().includes('Pick a symptom and the domain'));
+	ok('drawer: no adopt step in the post-adopt world',
+		btn('Adopt into a profile') == null);
+	for (const label of ['A site does not open', 'Opens, then stalls', 'App or video (QUIC)',
+		'Broke after anti-DPI', 'Calls or voice (UDP)'])
+		ok('drawer: the symptom chip ' + label, btn(label) != null);
+	ok('drawer: the domain input + Run check',
+		inputByPh('Domain to fix') != null && btn('Run check') != null);
+
+	/* -- B. run check: validation, coverage precheck, probe start -- */
+	click(btn('Run check'));
+	await tick(); await tick();
+	ok('wizard: no symptom picked is caught inline (no rpc)',
+		texts().includes('Pick a symptom first') && EXPLAIN_CALLED === 0 &&
+		LAST_START_ARGS == null);
+
+	/* the calls-voice immediate explanation (the design contract) */
+	click(btn('Calls or voice (UDP)'));
+	await tick();
+	ok('calls-voice: the immediate honest explanation',
+		texts().includes('outside the anti-DPI scope'));
+	click(btn('A site does not open'));
+	await tick();
+	ok('symptom: picking another symptom drops the calls-voice note',
+		!texts().includes('outside the anti-DPI scope'));
+
+	type(inputByPh('Domain to fix'), 'not a domain');
+	click(btn('Run check'));
+	await tick(); await tick();
+	ok('wizard: an invalid domain is caught inline (no rpc)',
+		texts().includes('Enter a valid domain') && EXPLAIN_CALLED === 0 &&
+		LAST_START_ARGS == null);
+	type(inputByPh('Domain to fix'), 'Delta.Example');
+	click(btn('Run check'));
+	await tick(); await tick(); await tick(); await tick();
+	ok('wizard: the coverage precheck ran before the start',
+		EXPLAIN_CALLED === 1, EXPLAIN_CALLED);
+	ok('wizard: the one-domain start carries the CLI grammar',
+		LAST_START_ARGS != null &&
+		LAST_START_ARGS.join(' ') === 'probe start --domain delta.example --attempts 2 --timeout 6',
+		LAST_START_ARGS);
+	ok('wizard: the measured domain is pinned (not the input buffer)',
+		ad.state.wizard.domain === 'delta.example');
+	ok('wizard: the running hint names the measured domain',
+		texts().includes('Running the check for delta.example'));
+
+	/* -- C. done -> the no_effect triage (covered) + candidates -- */
+	REPORT = { schema: 1, state: 'done', finished_at: 1100, domains: ['delta.example'],
+		attempts: 2, timeout: 6, strategy_argv: ['--filter-tcp=443'], warnings: [],
+		results: [ { domain: 'delta.example',
+			route: { state: 'direct', chain: 'DIRECT', detail: null },
+			plain: { class: 'tls_drop', mixed: false, attempts: [] },
+			desync: { class: 'tls_drop', mixed: false, attempts: [] },
+			verdict: 'no_effect',
+			reason: 'both legs fail: plain tls_drop, desync tls_drop' } ] };
+	PROBE_KEY = { state: 'done', tested_at: 1100,
+		verdicts: [ { domain: 'delta.example', verdict: 'no_effect' } ],
+		progress: null, strategy_current: true };
+	await drainDone(1100);
+	ok('wizard: the result table renders both legs',
+		texts().includes('3. Result') && texts().includes('Without the strategy') &&
+		texts().includes('tls_drop'));
+	ok('wizard: the no_effect finding names the dead strategy',
+		texts().includes('still blocked with it - the current strategy does not get through'));
+	ok('wizard: candidates ordered gentle -> aggressive by risk',
+		texts().indexOf('Split the TLS hello') >= 0 &&
+		texts().indexOf('Split the TLS hello') < texts().indexOf('Send the hello out of order'));
+	ok('wizard: the words-only filter drops the informational entry',
+		!texts().includes('Description only - no usable words shipped'));
+	ok('wizard: the symptom filter drops foreign-symptom entries',
+		!texts().includes('Fake QUIC initials'));
+	ok('wizard: the bypass alternative rides the candidate flow',
+		btn('Create a bypass policy instead') != null);
+	ok('wizard: check again is enabled while nothing is staged',
+		btn('Check again') != null && btn('Check again').attrs.disabled == null);
+	ok('wizard: no restart badge before staging',
+		!texts().includes('Apply restarts the engine'));
+
+	/* -- D. Use a candidate: profile + list + policy staged (the issue
+	 *    criterion: no_effect -> new profile + policy, never a direct write) -- */
+	const savesBefore = UCI._saves;
+	click(btn('Use'));
+	await tick(); await tick(); await tick();
+	ok('wizard fix: the domain list staged with the domain',
+		JSON.stringify(uciGet('list_fix_delta_example', 'domains')) === JSON.stringify(['delta.example']),
+		uciGet('list_fix_delta_example', 'domains'));
+	ok('wizard fix: the profile carries the entry words byte-exact',
+		JSON.stringify(uciGet('prof_tls_over_tcp_generic', 'strategy_words')) ===
+		JSON.stringify(WIZ_ENTRIES[0].words),
+		uciGet('prof_tls_over_tcp_generic', 'strategy_words'));
+	ok('wizard fix: the profile keeps the library bookmark + metadata',
+		uciGet('prof_tls_over_tcp_generic', 'preset') === 'tls-split' &&
+		uciGet('prof_tls_over_tcp_generic', 'proto') === 'tcp' &&
+		uciGet('prof_tls_over_tcp_generic', 'enabled') === '1');
+	const dbgPol = () => JSON.stringify(uciGet('pol_fix_delta_example')) + ' | all=' +
+		JSON.stringify((UCI.sections('wanguard-antidpi', 'policy') || []).map((s) => s['.name']));
+	ok('wizard fix: the policy targets the list + the new profile',
+		uciGet('pol_fix_delta_example', 'action') === 'strategy' &&
+		uciGet('pol_fix_delta_example', 'domainlist') === 'list_fix_delta_example' &&
+		uciGet('pol_fix_delta_example', 'profile') === 'prof_tls_over_tcp_generic' &&
+		uciGet('pol_fix_delta_example', 'proto') === 'tcp' &&
+		uciGet('pol_fix_delta_example', 'priority') === '20', dbgPol());
+	ok('wizard fix: the honest restart badge (the argv drifts)',
+		texts().includes('Apply restarts the engine'));
+	ok('wizard fix: the staged summary chip',
+		texts().includes('Staged: TLS over TCP (generic) + Fix: delta.example'));
+	ok('wizard fix: check again is gated until the apply',
+		btn('Check again').attrs.disabled === '' &&
+		texts().includes('Apply or discard the staged changes first'));
+
+	/* -- E. Apply fix: everything through the shared pipeline -- */
+	click(btn('Apply fix'));
+	await tick(); await tick(); await tick(); await tick(); await tick(); await tick();
+	ok('wizard apply: the shared save -> apply(5) -> CLI apply pipeline ran',
+		UCI._saves === savesBefore + 1 && UCI._applyCalls.length >= 1 &&
+		UI._notes.some((n) => n[1].indexOf('Configuration applied') >= 0));
+	ok('wizard apply: the staged sections committed',
+		SERVER.committed['wanguard-antidpi'].pol_fix_delta_example != null &&
+		SERVER.committed['wanguard-antidpi'].prof_tls_over_tcp_generic != null);
+	ok('wizard apply: the staged summary dropped, the badge re-armed',
+		!texts().includes('Staged: TLS over TCP') &&
+		!texts().includes('Apply restarts the engine'));
+	ok('wizard apply: check again is enabled again',
+		btn('Check again') != null && btn('Check again').attrs.disabled == null);
+
+	/* -- F. check again rides the same path -- */
+	click(btn('Check again'));
+	await tick(); await tick(); await tick(); await tick();
+	ok('wizard: check again re-runs the measured domain',
+		LAST_START_ARGS != null &&
+		LAST_START_ARGS.join(' ') === 'probe start --domain delta.example --attempts 2 --timeout 6',
+		LAST_START_ARGS);
+	ok('wizard: the coverage precheck rides the re-check', EXPLAIN_CALLED === 2);
+	/* drain the running state the start stub produced (the check card's
+	 * Cancel - the wizard reuses the same job slot) */
+	click(btn('Cancel check'));
+	await tick(); await tick(); await tick(); await tick(); await tick();
+
+	/* -- G. breaks -> the bypass policy (the issue criterion) -- */
+	REPORT = { schema: 1, state: 'done', finished_at: 1200, domains: ['delta.example'],
+		attempts: 2, timeout: 6, strategy_argv: ['--filter-tcp=443'], warnings: [],
+		results: [ { domain: 'delta.example',
+			route: { state: 'direct', chain: 'DIRECT', detail: null },
+			plain: { class: 'ok', mixed: false, attempts: [] },
+			desync: { class: 'tls_reset', mixed: false, attempts: [] },
+			verdict: 'breaks',
+			reason: 'plain ok but desync tls_reset - the origin chokes on the desynced hello' } ] };
+	PROBE_KEY = { state: 'done', tested_at: 1200,
+		verdicts: [ { domain: 'delta.example', verdict: 'breaks' } ],
+		progress: null, strategy_current: true };
+	await gotoTests();
+	ok('breaks: the finding names the skip-the-desync direction',
+		texts().includes('this domain must skip the desync'));
+	ok('breaks: no candidates for a self-inflicted break',
+		btn('Use') == null && btn('Create a bypass policy instead') == null);
+	click(btn('Create a bypass policy'));
+	await tick(); await tick(); await tick();
+	ok('breaks fix: the bypass policy staged on the reused list',
+		uciGet('pol_bypass_delta_example', 'action') === 'bypass' &&
+		uciGet('pol_bypass_delta_example', 'proto') === 'quic tcp udp' &&
+		uciGet('pol_bypass_delta_example', 'domainlist') === 'list_fix_delta_example' &&
+		uciGet('pol_bypass_delta_example', 'priority') === '30',
+		JSON.stringify(uciGet('pol_bypass_delta_example')) + ' | prio=' +
+		uciGet('pol_bypass_delta_example', 'priority') + ' | pols=' +
+		JSON.stringify((UCI.sections('wanguard-antidpi', 'policy') || []).map((s) => [s['.name'], s.priority])));
+	ok('breaks fix: the restart badge (a new policy block)',
+		texts().includes('Apply restarts the engine'));
+	/* clean the staging for the next scenario */
+	click(btn('Apply fix'));
+	await tick(); await tick(); await tick(); await tick(); await tick(); await tick();
+
+	/* -- H. dns_block -> the honest "this is not anti-DPI" (the issue
+	 *    criterion) -- */
+	REPORT = { schema: 1, state: 'done', finished_at: 1300, domains: ['delta.example'],
+		attempts: 2, timeout: 6, strategy_argv: ['--filter-tcp=443'], warnings: [],
+		results: [ { domain: 'delta.example',
+			route: null,
+			plain: { class: 'dns_block', mixed: false, attempts: [] },
+			desync: null,
+			verdict: 'not_applicable',
+			reason: 'path-layer failure on both legs (dns_block) - DNS/IP level, not anti-DPI' } ] };
+	PROBE_KEY = { state: 'done', tested_at: 1300,
+		verdicts: [ { domain: 'delta.example', verdict: 'not_applicable' } ],
+		progress: null, strategy_current: true };
+	await gotoTests();
+	ok('dns_block: the honest not-anti-DPI verdict',
+		texts().includes('not an anti-DPI question') &&
+		texts().includes('DNS filter dashboard'));
+	ok('dns_block: no fix is offered here',
+		btn('Use') == null && btn('Create a bypass policy') == null &&
+		btn('Create a bypass policy instead') == null);
+	ok('dns_block: check again stays available',
+		btn('Check again') != null);
+
+	/* -- I. not covered -> add to list (the whitelist-mode scoping) -- */
+	SERVER.committed['wanguard-antidpi'].whitelist.enabled = '1';
+	UCI.unload('wanguard-antidpi');
+	EXPLAIN = { covered: false, source: 'none', policy: null,
+		note: 'whitelist mode - the host is outside every list and passes unmodified' };
+	const DONE_NOEFFECT = () => ({ schema: 1, state: 'done', finished_at: 1400,
+		domains: ['delta.example'], attempts: 2, timeout: 6,
+		strategy_argv: ['--filter-tcp=443'], warnings: [],
+		results: [ { domain: 'delta.example',
+			route: { state: 'direct', chain: 'DIRECT', detail: null },
+			plain: { class: 'tls_drop', mixed: false, attempts: [] },
+			desync: { class: 'tls_drop', mixed: false, attempts: [] },
+			verdict: 'no_effect',
+			reason: 'both legs fail: plain tls_drop, desync tls_drop' } ] });
+	REPORT = DONE_NOEFFECT();
+	PROBE_KEY = { state: 'done', tested_at: 1400,
+		verdicts: [ { domain: 'delta.example', verdict: 'no_effect' } ],
+		progress: null, strategy_current: true };
+	await gotoTests();
+	/* a fresh measurement is what refreshes the coverage precheck (the
+	 * committed world changed underneath the last one) */
+	click(btn('Check again'));
+	await tick(); await tick(); await tick(); await tick();
+	ok('not covered: the re-check re-ran the coverage precheck',
+		LAST_START_ARGS.join(' ') === 'probe start --domain delta.example --attempts 2 --timeout 6');
+	REPORT = DONE_NOEFFECT();
+	/* the status key must follow the finished report - the drain's render
+	 * re-arms the fast poll while the STATUS doc says running, and the
+	 * tick re-renders on the DONE report: a stub-frozen running key would
+	 * loop (in production the CLI corrects a stale running report itself) */
+	PROBE_KEY = { state: 'done', tested_at: 1400,
+		verdicts: [ { domain: 'delta.example', verdict: 'no_effect' } ],
+		progress: null, strategy_current: true };
+	const e2 = poll._intervals.find((p) => p[1] === 2) || null;
+	if (e2) { await e2[0](); await tick(); await tick(); await tick(); await tick(); }
+	ok('not covered: the finding says the strategy never applies',
+		texts().includes('outside the desync scope - the strategy never applies'));
+	ok('not covered: the fix is the list target + add button',
+		selects().length >= 1 && btn('Add delta.example to the list') != null);
+	ok('not covered: no candidates while out of scope',
+		btn('Use') == null);
+	click(btn('Add delta.example to the list'));
+	await tick(); await tick(); await tick();
+	ok('not covered fix: the domain staged into the legacy whitelist',
+		(uciGet('whitelist', 'domains') || []).indexOf('delta.example') >= 0,
+		uciGet('whitelist', 'domains'));
+	ok('not covered fix: the honest no-restart badge (list-only edit)',
+		texts().includes('Applies without an engine restart') &&
+		!texts().includes('Apply restarts the engine'));
+	ok('not covered fix: check again gated until the apply',
+		btn('Check again').attrs.disabled === '');
+});
+
+suite('#131 fix wizard: legacy adopt (F2), degradation, honesty corners', async () => {
+	let REPORT = { schema: 1, state: 'idle' };
+	let PROBE_KEY = { state: 'idle', tested_at: null, verdicts: null, progress: null, strategy_current: null };
+	let EXPLAIN = { covered: true, source: 'catch-all', policy: null, note: 'blanket mode' };
+	let PRESETS_MODE = 'fail';
+	let LAST_START_ARGS = null;
+
+	SERVER = freshServer(); /* the legacy world: engine.nfqws2_opt words, no profile sections */
+	UCI = makeUci(SERVER);
+
+	RPC.routes['file.exec'] = (cmd, params) => {
+		const sub = (params && params[0]) || '';
+		if (sub === 'status')
+			return Promise.resolve({ code: 0, stdout: STATUS({
+				engine: { pid: '9', version: 'nfqws2 v1.0.8', profiles: 0, policies: 0,
+					hostlists: [], running_argv: [ 'nfqws2', '--filter-tcp=443' ] },
+				probe: PROBE_KEY
+			}), stderr: '' });
+		if (sub === 'engine-cmdline')
+			return Promise.resolve({ code: 0, stdout: BASE_CMDLINE, stderr: '' });
+		if (sub === 'presets')
+			return (PRESETS_MODE === 'ok')
+				? Promise.resolve({ code: 0, stdout: WIZ_LIB_OK(WIZ_ENTRIES), stderr: '' })
+				: Promise.resolve({ code: 1, stdout: '', stderr: 'presets: catalog unavailable' });
+		if (sub === 'explain')
+			return Promise.resolve({ code: 0,
+				stdout: JSON.stringify(Object.assign({ host: params[1] }, EXPLAIN, { host: params[1] })),
+				stderr: '' });
+		if (sub === 'probe' && params[1] === 'report')
+			return Promise.resolve({ code: 0, stdout: JSON.stringify(REPORT), stderr: '' });
+		if (sub === 'probe' && params[1] === 'start') {
+			LAST_START_ARGS = params.slice();
+			const dom = params[params.indexOf('--domain') + 1];
+			REPORT = { schema: 1, state: 'running', pid: 42, started_at: 1000, finished_at: null,
+				domains: [dom], attempts: 2, timeout: 6,
+				strategy_argv: ['--filter-tcp=443'], warnings: [], results: [], error: null };
+			PROBE_KEY = { state: 'running', tested_at: 1000, verdicts: null,
+				progress: { done: 0, total: 1 }, strategy_current: null };
+			return Promise.resolve({ code: 0, stdout: 'probe started: 1 domain(s)\n', stderr: '' });
+		}
+		if (sub === 'probe' && params[1] === 'cancel') {
+			REPORT = Object.assign({}, REPORT, { state: 'cancelled', finished_at: 1100 });
+			PROBE_KEY = { state: 'cancelled', tested_at: 1000, verdicts: null, progress: null, strategy_current: null };
+			return Promise.resolve({ code: 0, stdout: 'probe: cancelled (pid 42)\n', stderr: '' });
+		}
+		if (sub === 'apply' && params.indexOf('--check') >= 0)
+			return Promise.resolve({ code: 0, stdout: JSON.stringify({ ok: true, checks: {}, warnings: [] }), stderr: '' });
+		if (sub === 'apply')
+			return Promise.resolve({ code: 0, stdout: APPLY_OK_STEPS, stderr: '' });
+		return Promise.resolve({ code: 2, stdout: '', stderr: 'unexpected: ' + params.join(' ') });
+	};
+	RPC.routes['uci.revert'] = (conf) => { RPC._reverted = conf; return Promise.resolve({ code: 0 }); };
+
+	ad = loadCore();
+	v = loadView(ad);
+	await v.load();
+	v.render();
+	await ad.refresh(); ad.update();
+
+	async function gotoTests() {
+		await ad.refresh();
+		ad.state.activeTab = 'tests';
+		ad.renderBody();
+		await tick(); await tick(); await tick(); await tick();
+	}
+
+	/* -- A. F2: the legacy mode gates the wizard behind the adopt step -- */
+	await gotoTests();
+	click(btn("What doesn't work?"));
+	await tick(); await tick(); await tick(); await tick();
+	ok('legacy: the adopt step gates the wizard',
+		texts().includes('Legacy strategy detected') &&
+		texts().includes('no engine restart'));
+	ok('legacy: no symptom/domain flow before the adopt',
+		btn('A site does not open') == null && inputByPh('Domain to fix') == null);
+	click(btn('Adopt into a profile'));
+	await tick(); await tick(); await tick();
+	ok('legacy: the adopt stages the profile with the legacy words',
+		JSON.stringify(uciGet('prof_adopted_legacy', 'strategy_words')) ===
+		JSON.stringify(['--filter-tcp=443', '--payload=tls_client_hello']),
+		uciGet('prof_adopted_legacy', 'strategy_words'));
+	ok('legacy: the adopt is argv-neutral (the honest badge)',
+		texts().includes('Applies without an engine restart') &&
+		!texts().includes('Apply restarts the engine'));
+	ok('legacy: the wizard flow opens after the adopt',
+		btn('A site does not open') != null && inputByPh('Domain to fix') != null);
+	/* commit the adopt - the staged gate would block every later re-check */
+	click(btn('Apply fix'));
+	await tick(); await tick(); await tick(); await tick(); await tick(); await tick();
+	ok('legacy: the adopt committed through the shared pipeline',
+		SERVER.committed['wanguard-antidpi'].prof_adopted_legacy != null);
+
+	/* -- B. run in the adopted world; the library degrades honestly -- */
+	click(btn('A site does not open'));
+	await tick();
+	type(inputByPh('Domain to fix'), 'delta.example');
+	click(btn('Run check'));
+	await tick(); await tick(); await tick(); await tick();
+	ok('legacy world: the start rode the shared path',
+		LAST_START_ARGS != null &&
+		LAST_START_ARGS.join(' ') === 'probe start --domain delta.example --attempts 2 --timeout 6',
+		LAST_START_ARGS);
+	REPORT = { schema: 1, state: 'done', finished_at: 1100, domains: ['delta.example'],
+		attempts: 2, timeout: 6, strategy_argv: ['--filter-tcp=443'], warnings: [],
+		results: [ { domain: 'delta.example',
+			route: { state: 'direct', chain: 'DIRECT', detail: null },
+			plain: { class: 'tls_drop', mixed: false, attempts: [] },
+			desync: { class: 'tls_drop', mixed: false, attempts: [] },
+			verdict: 'no_effect',
+			reason: 'both legs fail: plain tls_drop, desync tls_drop' } ] };
+	PROBE_KEY = { state: 'done', tested_at: 1100,
+		verdicts: [ { domain: 'delta.example', verdict: 'no_effect' } ],
+		progress: null, strategy_current: true };
+	const entry = poll._intervals.find((p) => p[1] === 2) || null;
+	if (entry) { await entry[0](); await tick(); await tick(); await tick(); await tick(); }
+	ok('library unavailable: the honest warning, no candidates, no crash',
+		texts().includes('Library unavailable') && btn('Use') == null &&
+		texts().includes('3. Result'));
+
+	/* -- C. a bypass policy already owning the domain: no fix offered -- */
+	EXPLAIN = { covered: false, source: 'policy',
+		policy: { action: 'bypass', id: 'pol_bypass', name: 'Bypass', proto: 'tcp',
+			list: 'Video domains', device_group: '' },
+		note: 'bypass policy - matching traffic passes unmodified' };
+	/* the coverage precheck refreshes on a fresh measurement */
+	click(btn('Check again'));
+	await tick(); await tick(); await tick(); await tick();
+	REPORT = { schema: 1, state: 'done', finished_at: 1200, domains: ['delta.example'],
+		attempts: 2, timeout: 6, strategy_argv: ['--filter-tcp=443'], warnings: [],
+		results: [ { domain: 'delta.example',
+			route: { state: 'direct', chain: 'DIRECT', detail: null },
+			plain: { class: 'tls_drop', mixed: false, attempts: [] },
+			desync: { class: 'tls_drop', mixed: false, attempts: [] },
+			verdict: 'no_effect',
+			reason: 'both legs fail: plain tls_drop, desync tls_drop' } ] };
+	PROBE_KEY = { state: 'done', tested_at: 1200,
+		verdicts: [ { domain: 'delta.example', verdict: 'no_effect' } ],
+		progress: null, strategy_current: true };
+	const e2 = poll._intervals.find((p) => p[1] === 2) || null;
+	if (e2) { await e2[0](); await tick(); await tick(); await tick(); await tick(); }
+	ok('bypass-owned: the finding points at the Policies tab',
+		texts().includes('A bypass policy already passes this domain unmodified'));
+	ok('bypass-owned: no fix actions here',
+		btn('Use') == null && btn('Create a bypass policy') == null &&
+		btn('Add delta.example to the list') == null);
+
+	/* -- D. another domain's report does not leak into the wizard -- */
+	EXPLAIN = { covered: true, source: 'catch-all', policy: null, note: 'blanket mode' };
+	REPORT = { schema: 1, state: 'done', finished_at: 1300, domains: ['other.example'],
+		attempts: 2, timeout: 6, strategy_argv: ['--filter-tcp=443'], warnings: [],
+		results: [ { domain: 'other.example',
+			route: { state: 'direct', chain: 'DIRECT', detail: null },
+			plain: { class: 'ok', mixed: false, attempts: [] },
+			desync: { class: 'ok', mixed: false, attempts: [] },
+			verdict: 'not_needed', reason: 'both legs ok on this path' } ] };
+	PROBE_KEY = { state: 'done', tested_at: 1300,
+		verdicts: [ { domain: 'other.example', verdict: 'not_needed' } ],
+		progress: null, strategy_current: true };
+	await gotoTests();
+	ok('foreign report: the wizard shows no result for an unmeasured domain',
+		!texts().includes('3. Result'));
+
+	/* -- E. close -- */
+	const closeBtn = findAll(ad.state.bodyNode,
+		(n) => n.tag === 'button' && flat(n) === '\u00d7')[0] || null;
+	ok('drawer: the close button renders', closeBtn != null);
+	click(closeBtn);
+	await tick(); await tick();
+	ok('drawer: close drops the wizard (the entry stays)',
+		ad.state.wizard.open === false && !texts().includes('Pick a symptom and the domain'));
+});
+
 /* ==================== #127 strategy library sync ==================== */
 
 /* the catalog (router/strategies.json) is the single source for the preset
