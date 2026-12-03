@@ -447,6 +447,18 @@ grep -qF "strategy_warnings" "$CORE" \
 	|| fail "the Strategy warnings chip lost its status surface (issue #130)"
 grep -qF "'probe', 'start'" "$CORE" \
 	|| fail "the check card must start through the probe start CLI (issue #130)"
+grep -qF "What doesn't work?" "$CORE" \
+	|| fail "the fix wizard lost its entry point (issue #131)"
+grep -qF "WIZARD_SYMPTOMS" "$CORE" \
+	|| fail "the fix wizard symptom catalog must stay (issue #131)"
+grep -qF "'explain', domain, '--json'" "$CORE" \
+	|| fail "the fix wizard triage must read the coverage precheck (issue #131)"
+grep -qF "wizardFixApply" "$CORE" \
+	|| fail "the wizard candidate fix must stage through the uci verbs (issue #131)"
+grep -qF "wizardAdoptLegacy" "$CORE" \
+	|| fail "the legacy-mode adopt step (F2) must stay (issue #131)"
+grep -qF "probeStartCall" "$CORE" \
+	|| fail "the check card and the wizard must share one probe-start path (issue #131)"
 echo "VIEW-OK"
 
 echo "== [9] apk del removes the real tab, keeps the simulated luci-app-wanguard + core"
