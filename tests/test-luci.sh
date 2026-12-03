@@ -311,6 +311,23 @@ grep -qF -- "--lua-desync=multisplit:pos=midsld" "$CORE" \
 	|| fail "the TLS preset words drifted from the engine-tested set (test-profiles [10])"
 grep -qF -- "--lua-desync=fake:repeats=2" "$CORE" \
 	|| fail "the QUIC preset words drifted from the engine-tested set (test-profiles [10])"
+# the #132 library export/import: client-side only (uci.add/set staging, no
+# new CLI, no ACL extension), the honest #64 caption, and the per-row
+# last-check chip derived from status.probe
+grep -qF "profilesExportDoc" "$CORE" \
+	|| fail "the library export lost its pure doc builder (#132)"
+grep -qF "profilesImportDoc" "$CORE" \
+	|| fail "the library import lost its pure staging consumer (#132)"
+grep -qF "uci.add('wanguard-antidpi', 'profile'" "$CORE" \
+	|| fail "the import must stage through the uci client (no direct writes)"
+grep -qF "Stays on this router - nothing is published" "$CORE" \
+	|| fail "the export/import card lost the honest #64 privacy caption"
+grep -qF "wanguard-antidpi-library.json" "$CORE" \
+	|| fail "the export lost its download filename"
+grep -qF "profilesCheckChip" "$CORE" \
+	|| fail "the profile rows lost the status.probe last-check chip (#132)"
+grep -qF "saved - not applied to the strategy" "$CORE" \
+	|| fail "the disabled profile row lost the saved/not-applied phrasing (#132)"
 # the #127 strategy library: the catalog file + `presets --json` are the
 # canonical preset source now (test-profiles [10] engine-proves EVERY word
 # entry generated straight from it). The two core.js greps above stay: the
