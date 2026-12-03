@@ -446,6 +446,44 @@ function ok(name, cond, extra) {
 	if (cond) { pass++; console.log('ok - ' + name); }
 	else { fail++; console.log('NOT OK - ' + name + (extra !== undefined ? ' :: ' + JSON.stringify(extra) : '')); }
 }
+
+/* require-declaration lint (the v1.0.8-r5 live regression, impl(128) class):
+ * the LuCI 26.x loader injects ONLY the deps declared in the file head -
+ * the module factory is `(function(window, document, L<declared>) {...})`
+ * (see luci.js require()). This harness passes ui/uci/view/etc. as plain
+ * function parameters of loadView(), which MASKS a missing 'require X' -
+ * the page then dies live with "ReferenceError: ui is not defined" (the
+ * "+ New profile" header button added a bare ui.createHandlerFn to the
+ * view without the head declaration). Any bare module identifier usage
+ * must have the matching head declaration; the scan strips comments and
+ * reads the same require-line grammar as the real loader. */
+const LINT_MODULES = ['ui', 'uci', 'view', 'fs', 'rpc', 'form', 'poll', 'dom', 'firewall', 'network'];
+function require_lint(name, src) {
+	let out = '', i = 0, comment = 0;
+	while (i < src.length) {
+		const c = src[i], d = src[i + 1] || '';
+		if (comment === 0 && c === '/' && d === '*') { comment = 2; i += 2; continue; }
+		if (comment === 0 && c === '/' && d === '/') { comment = 1; i += 2; continue; }
+		if (comment === 2 && c === '*' && d === '/') { comment = 0; out += ' '; i += 2; continue; }
+		if (comment === 1 && c === '\n') { comment = 0; out += '\n'; i++; continue; }
+		if (comment === 0) out += c;
+		i++;
+	}
+	const declared = new Set();
+	const re = /^[ \t]*'require\s+([A-Za-z0-9_.-]+)(?:[ \t]+as\s+([A-Za-z_][A-Za-z0-9_]*))?[ \t]*';?\s*$/gm;
+	let m;
+	while ((m = re.exec(out)) !== null)
+		declared.add(m[2] || m[1].replace(/[^a-zA-Z0-9_]/g, '_'));
+	const missing = LINT_MODULES.filter((mod) => {
+		if (declared.has(mod)) return false;
+		return new RegExp('(?<![\\w.$\'"`])' + mod + '\\s*\\.', 'g').test(out);
+	});
+	ok(`require-lint (${name}): bare module usages declared`, missing.length === 0,
+		missing.map((mod) => `add 'require ${mod}' to the file head`).join('; '));
+}
+require_lint('core.js', CORE_SRC);
+require_lint('view/wanguard/antidpi.js', VIEW_SRC);
+
 function texts() { return flat(ad.state.bodyNode); }
 function btn(label) { return findButton(ad.state.bodyNode, label); }
 function btnN(label, idx) {

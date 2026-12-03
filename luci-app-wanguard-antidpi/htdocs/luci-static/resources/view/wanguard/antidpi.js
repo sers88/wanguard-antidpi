@@ -18,6 +18,7 @@
 'use strict';
 'require view';
 'require poll';
+'require ui';
 'require wanguard-antidpi.core as ad';
 
 return view.extend({
