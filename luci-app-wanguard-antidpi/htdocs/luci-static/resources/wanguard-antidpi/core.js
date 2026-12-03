@@ -149,7 +149,8 @@ var state = {
 			report: null,   /* the full probe report doc (probe report --json) */
 			reportError: null, /* rpc/parse failure of the last report fetch */
 			syncedAt: null, /* the tested_at of the last report sync (one fetch per finished run) */
-			domainNode: null /* the live input node (the Check-another-domain focus) */
+			domainNode: null, /* the live input node (the Check-another-domain focus) */
+			errorNode: null /* the live inline-error node (surgical dismissal) */
 		},
 		probeHost: null   /* the probe card holder - patched by the fast poll */
 	},
@@ -879,6 +880,31 @@ function probeLegLabel(leg) {
 	return leg.class || '?';
 }
 
+/* dismiss the inline error WITHOUT rebuilding the card: a full re-render
+ * replaces the focused input mid-typing (the focus drop eats keystrokes);
+ * the error <p> is simply unhooked from the live DOM instead */
+function probeErrorDismiss() {
+	var ps = state.tests.probe;
+	if (ps.error == null)
+		return;
+	ps.error = null;
+	var el = ps.errorNode;
+	if (el != null && el.parentNode != null &&
+		typeof el.parentNode.removeChild == 'function')
+		el.parentNode.removeChild(el);
+	ps.errorNode = null;
+}
+
+/* the domain the card holds RIGHT NOW: the live input node is the truth
+ * (a datalist pick commits the value without an 'input' event in some
+ * browsers, so the ps.domain sync may lag until 'change') */
+function probeDomainInputValue() {
+	var ps = state.tests.probe;
+	if (ps.domainNode != null && ps.domainNode.value != null)
+		return String(ps.domainNode.value);
+	return ps.domain;
+}
+
 /* the domains of the last finished run (the report's plan, or the status
  * summary) - the Re-run triage action re-runs THESE, whatever the input
  * currently holds */
@@ -916,7 +942,11 @@ function testsProbeCard(loadError) {
 	}
 	var running = probeRunning();
 
-	/* the domain input: the user's own lists suggest, free entry allowed */
+	/* the domain input: the user's own lists suggest, free entry allowed.
+	 * BOTH events bind here: a datalist pick commits the value without an
+	 * 'input' event in some browsers (only 'change'), plain typing fires
+	 * 'input'. The live node value is read again at Start time - the
+	 * input content, not the event stream, is the truth. */
 	var domInput = E('input', {
 		'class': 'wg-ad-search', 'type': 'text', 'list': 'wg-ad-probe-domains',
 		'placeholder': _('Domain to check'),
@@ -924,14 +954,17 @@ function testsProbeCard(loadError) {
 		'disabled': (running || ps.startBusy) ? '' : null,
 		'input': function(ev) {
 			ps.domain = ev.target.value;
-			/* a stale inline error must not outlive its cause */
-			if (ps.error != null) {
-				ps.error = null;
-				probeRenderProbeCard();
-			}
+			probeErrorDismiss();
+		},
+		'change': function(ev) {
+			ps.domain = ev.target.value;
+			probeErrorDismiss();
 		}
 	});
 	ps.domainNode = domInput;
+	/* the live value as a PROPERTY (real DOM reflects the attribute on a
+	 * fresh node, the harness does not - and Start reads the property) */
+	domInput.value = ps.domain;
 	card.appendChild(E('div', { 'class': 'wg-ad-formrow' }, [
 		domInput,
 		E('datalist', { 'id': 'wg-ad-probe-domains' },
@@ -969,8 +1002,10 @@ function testsProbeCard(loadError) {
 			})
 		]));
 
-	if (ps.error != null)
-		card.appendChild(E('p', { 'class': 'wg-ad-error' }, [ ps.error ]));
+	if (ps.error != null) {
+		ps.errorNode = E('p', { 'class': 'wg-ad-error' }, [ ps.error ]);
+		card.appendChild(ps.errorNode);
+	}
 	if (ps.reportError != null)
 		card.appendChild(E('p', { 'class': 'wg-ad-error' }, [ ps.reportError ]));
 
@@ -1084,7 +1119,7 @@ function testsProbeStart(domainsOverride) {
 	 * even after the input was cleared or changed */
 	var domains = (domainsOverride != null)
 		? (Array.isArray(domainsOverride) ? domainsOverride.slice() : [ domainsOverride ])
-		: [ ps.domain ];
+		: [ probeDomainInputValue() ];
 	domains = domains.map(function(d) {
 		return String(d == null ? '' : d).replace(/^\s+|\s+$/g, '').toLowerCase();
 	}).filter(function(d) { return d.length > 0; });
