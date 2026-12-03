@@ -94,6 +94,9 @@ jp_str 's.engine.version' | grep -q . || fail "engine.version empty (binary ship
 [ "$(jp 's.mihomo.state')" = "null" ] || fail "expected mihomo state null"
 [ "$(jp 's.pending.count')" = "0" ] || fail "expected zero pending changes"
 [ "$(jp 'length(s.events)')" != "" ] || fail "events must always be an array"
+v="$(jp 'type(s.strategy_warnings)')"
+[ "$v" = "null" ] || [ "$v" = "array" ] \
+	|| fail "strategy_warnings must be an array (live lint) or null (engine stopped), got $v"
 [ "$(jp 'length(keys(s.degraded))')" != "0" ] || fail "expected degraded entries (no table, no mihomo)"
 jp 's.degraded' | grep -q nft || fail "degraded must mention nft"
 jp 's.degraded' | grep -q mihomo || fail "degraded must mention mihomo"

@@ -156,11 +156,14 @@ The feed ships `luci-app-wanguard-antidpi`, a single page under
 | Domain lists | the SNI lists policies match on, and the desync mode (blanket / whitelist) |
 | Sources | the forward-source scope (issue #102): LAN CIDR groups opt their forward traffic into the queue, read-only auto group marks, live per-source counters |
 | Tunnel protection | the exclusion set - static pins, updater hosts, refresh/expiry intervals: what the nft table and the engine never desynchronize |
-| Tests & Logs | queue counters with a per-tick delta, `apply --check` validation, the engine verbose-logging toggle, a filtered syslog tail |
+| Tests & Logs | the domain check (`Check a domain`, issue #130: measure plain vs the current strategy for one of your domains, with a verdict and triage actions), queue counters with a per-tick delta, `apply --check` validation with the Strategy effectiveness row, the engine verbose-logging toggle, a filtered syslog tail |
 
 Everything on the page reads from ONE `wanguard-antidpi status --json`
 call per refresh; the heavier probes (`apply --check`, `apply`, the log
-fetch) run strictly on demand behind their buttons. Editors stage changes
+fetch) run strictly on demand behind their buttons. The one deliberate
+exception is the domain check's progress: while a probe job runs, the
+Tests tab polls `probe report --json` (a tmpfs read) every 2 s and stops
+the moment the job ends. Editors stage changes
 client-side - nothing reaches the router until you apply. The pending
 bar's **Review & Apply** commits the staged UCI and then runs the
 idempotent `apply` orchestration, whose engine step restarts the service
@@ -625,7 +628,11 @@ Rules of the road:
   desync function that never receives packets (the engine runs it inert) -
   apply warns on stderr and continues. The LuCI profile editor refuses to
   stage such words in the first place (an inline error, same contract as
-  the whitespace guard); the warnings panel is a later UX stage.
+  the whitespace guard). Since issue #130 the warnings surface everywhere
+  they matter: `apply --check --json` carries `warnings[]`, `status
+  --json` carries `strategy_warnings` (the lint over the LIVE engine argv,
+  null while the engine is stopped), the Overview shows a "Strategy
+  warnings" chip, and the Validation card adds one after a check run.
 - **events (issue #88)**: `wanguard-antidpi events [--json]
   [--filter=engine|nfqws2|antidpi|mihomo] [--tail=N]` - the Tests & Logs
   log viewer's surface. Same syslog tail as the status events (engine =
@@ -677,7 +684,20 @@ Rules of the road:
   the small additive `probe` key (state, verdicts, tested_at,
   `strategy_current` - false after any strategy edit until the probe
   runs again). The engine is never restarted, UCI and nft are never
-  touched. DRYRUN prints the plan and spawns nothing.
+  touched. DRYRUN prints the plan and spawns nothing. The LuCI surface
+  (issue #130) rides the same CLI: the Tests tab's "Check a domain" card
+  (the input suggests the domains of your own lists, the advanced row
+  carries attempts/timeout, Start/Cancel), a results table (without
+  strategy / with current strategy / route / verdict + reason) with
+  verdict chips and triage actions (Re-run / Check another domain /
+  Try another strategy), and the progress polled through `probe report
+  --json` every 2 s while - and only while - a job runs. The Validation
+  card's "Strategy effectiveness" row states the honest states: not
+  tested, helps on N of M domains (with the check time), not tested for
+  the current strategy (the strategy changed after the run), not
+  testable on this device (with the reason), plus the live
+  running/interrupted/cancelled states; a verdict banner never hides a
+  stale strategy.
 - **engine debug logging**: `uci set wanguard-antidpi.engine.debug='1'; uci
   commit wanguard-antidpi; /etc/init.d/wanguard-antidpi restart` - nfqws2
   then runs with `--debug=1` and logs per-packet verdicts to syslog

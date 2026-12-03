@@ -429,8 +429,24 @@ grep -qF "Diagnostic surface, not a resting state" "$CORE" \
 	|| fail "the debug card lost the turn-it-off warning (#88)"
 grep -qF "logread is unavailable on this system" "$CORE" \
 	|| fail "the log viewer lost the honest degraded card"
-grep -qF "Not tested - active probing arrives in a later release" "$CORE" \
-	|| fail "the provider effectiveness row must stay honest (#92 backlog)"
+grep -qF "Strategy effectiveness" "$CORE" \
+	|| fail "the Strategy effectiveness validation row must stay (issue #130)"
+grep -qF "Not tested - run a domain check" "$CORE" \
+	|| fail "the idle effectiveness row must point at the check (issue #130)"
+grep -qF "Not tested for the current strategy" "$CORE" \
+	|| fail "the stale-strategy effectiveness state must stay (issue #130)"
+grep -qF "Not testable on this device" "$CORE" \
+	|| fail "the not-testable effectiveness state must stay (issue #130)"
+grep -qF "Check a domain" "$CORE" \
+	|| fail "the domain check card lost its entry point (issue #130)"
+grep -qF "'probe', 'report', '--json'" "$CORE" \
+	|| fail "the check progress must poll through probe report --json (issue #130)"
+grep -qF "poll.remove" "$CORE" \
+	|| fail "the fast probe poll must remove itself when the job ends (issue #130)"
+grep -qF "strategy_warnings" "$CORE" \
+	|| fail "the Strategy warnings chip lost its status surface (issue #130)"
+grep -qF "'probe', 'start'" "$CORE" \
+	|| fail "the check card must start through the probe start CLI (issue #130)"
 echo "VIEW-OK"
 
 echo "== [9] apk del removes the real tab, keeps the simulated luci-app-wanguard + core"
