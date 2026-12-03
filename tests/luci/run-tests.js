@@ -3315,9 +3315,16 @@ suite('#130 domain check: card, progress, verdict, validation line, warnings, de
 	 * (the real pick sets the input value itself - emulated here) */
 	ad.state.tests.probe.domainNode.value = 'x.example';
 	fire(ad.state.tests.probe.domainNode, 'change', { target: { value: 'x.example' } });
-	click(btn('Start check'));
+	/* the REAL LuCI handler contract: createHandlerFn passes the click
+	 * EVENT as the first argument (verified against the deployed ui.js -
+	 * handleFileBrowser(ev){ ev.target... }) - the start must sanitize it
+	 * and read the live input instead (the live-acceptance root cause:
+	 * [object MouseEvent] as the override -> 'Enter a valid domain' on
+	 * every click) */
+	const startBtn = btn('Start check');
+	fire(startBtn, 'click', { target: startBtn, preventDefault: function() {} });
 	await tick(); await tick();
-	ok('triage: a datalist pick (change only) rides the start call',
+	ok('triage: a raw click event as the argument is sanitized - the live input starts',
 		LAST_START_ARGS.join(' ').indexOf('probe start --domain x.example ') == 0,
 		LAST_START_ARGS);
 	/* drain the running state */

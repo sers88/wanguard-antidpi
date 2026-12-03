@@ -1095,7 +1095,9 @@ function testsProbeCard(loadError) {
 		(!running)
 			? E('button', {
 				'class': 'btn cbi-button cbi-button-action',
-				'click': ui.createHandlerFn(null, testsProbeStart),
+				'click': ui.createHandlerFn(null, function() {
+					testsProbeStart();
+				}),
 				'disabled': ps.startBusy ? '' : null
 			}, [ _('Start check') ])
 			: E('button', {
@@ -1114,6 +1116,13 @@ function testsProbeCard(loadError) {
 function testsProbeStart(domainsOverride) {
 	var ps = state.tests.probe;
 	ps.error = null;
+	/* a raw handler binding receives the click EVENT as the first
+	 * argument (the LuCI createHandlerFn contract) - only a string or an
+	 * array of strings is a real override, everything else means "read
+	 * the live input" */
+	if (domainsOverride != null && typeof domainsOverride != 'string' &&
+		!Array.isArray(domainsOverride))
+		domainsOverride = null;
 	/* the triage Re-run passes the LAST CHECKED domains (the report's
 	 * plan), not the input text - Re-run must re-run what was measured
 	 * even after the input was cleared or changed */
