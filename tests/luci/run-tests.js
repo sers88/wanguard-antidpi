@@ -100,6 +100,8 @@ function E(spec, attrs, children) {
 		addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
 		appendChild(c) { if (c && typeof c === 'object') c.parentNode = this; this.children.push(c); return c; },
 		insertBefore(n) { if (n && typeof n === 'object') n.parentNode = this; this.children.push(n); return n; },
+		/* real DOM contract - the surgical error dismissal (#130) uses it */
+		removeChild(c) { this.children = this.children.filter((x) => x !== c); if (c) c.parentNode = null; return c; },
 		/* parent walk for the #97 apply-banner replacement (real dom.closest) */
 		closest(sel) {
 			const cls = String(sel).replace(/^\./, '');
@@ -3240,7 +3242,9 @@ suite('#130 domain check: card, progress, verdict, validation line, warnings, de
 	click(btn('Start check'));
 	await tick(); await tick();
 	ok('check: a budget rejection surfaces the CLI reason inline',
-		texts().includes('exceeds the 120s budget'));
+		texts().includes('exceeds the 120s budget'),
+		JSON.stringify({ err: ad.state.tests.probe.error, args: LAST_START_ARGS,
+			t: texts().slice(0, 150) }));
 	START_MODE = 'ok';
 
 	/* -- M. advanced fields ride the start call -- */
@@ -3290,11 +3294,31 @@ suite('#130 domain check: card, progress, verdict, validation line, warnings, de
 	await tick();
 	ok('triage: editing the input clears the stale inline error',
 		!texts().includes('Enter a valid domain'));
+	/* the dismissal must be surgical: the input node survives (a full
+	 * re-render would drop the focus mid-typing - the live-acceptance
+	 * lesson) */
+	ok('triage: the error dismissal kept the input node',
+		ad.state.tests.probe.domainNode != null &&
+		inputByPh('Domain to check') === ad.state.tests.probe.domainNode);
+	/* Re-run: the report plan, not the (now empty) input */
 	type(inputByPh('Domain to check'), '');
 	click(btn('Re-run'));
 	await tick(); await tick();
 	ok('triage: Re-run uses the report plan, not the (empty) input',
 		LAST_START_ARGS.join(' ').indexOf('probe start --domain alpha.example ') == 0,
+		LAST_START_ARGS);
+	/* drain the running state */
+	click(btn('Cancel check'));
+	await tick(); await tick(); await tick(); await tick();
+	/* a datalist pick commits the value WITHOUT an 'input' event in some
+	 * browsers - only 'change' fires; Start must read the live input
+	 * (the real pick sets the input value itself - emulated here) */
+	ad.state.tests.probe.domainNode.value = 'x.example';
+	fire(ad.state.tests.probe.domainNode, 'change', { target: { value: 'x.example' } });
+	click(btn('Start check'));
+	await tick(); await tick();
+	ok('triage: a datalist pick (change only) rides the start call',
+		LAST_START_ARGS.join(' ').indexOf('probe start --domain x.example ') == 0,
 		LAST_START_ARGS);
 	/* drain the running state */
 	click(btn('Cancel check'));
