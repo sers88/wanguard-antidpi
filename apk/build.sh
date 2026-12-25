@@ -67,6 +67,10 @@ pkg() { # pkg <name> <description> <depends> <stage-dir>
 # ---- wanguard-antidpi (core) ----
 W="$work/wanguard-antidpi"
 mkdir -p "$W/usr/bin" "$W/usr/share/wanguard-antidpi/lua" "$W/etc/config" "$W/etc/init.d"
+# file domain sources (#136): the package owns the directory (0755), the
+# user drops *.list files (0644) - apk keeps user files under /etc
+mkdir -p "$W/etc/wanguard-antidpi/lists.d"
+chmod 755 "$W/etc/wanguard-antidpi" "$W/etc/wanguard-antidpi/lists.d"
 # engine payload (static nfqws2 + gzipped lua strategies, unmodified)
 inst "$UP/nfqws2" "$W/usr/bin/nfqws2" 755
 inst "$UP/zapret-lib.lua.gz" "$W/usr/share/wanguard-antidpi/lua/zapret-lib.lua.gz" 644

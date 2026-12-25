@@ -19,6 +19,15 @@
 #       domains; a reader looping during repeated refreshes only ever sees
 #       a complete old or new list
 #   [5] policy list files take the same atomic path
+# Phase 2 (file domain sources, /etc/wanguard-antidpi/lists.d/*.list):
+#   [6] normalisation (CRLF, case, trailing dot, comments) + per-source
+#       counters + merged render with the UCI core
+#   [7] file sources never change the engine argv (golden)
+#   [8] 10k source gate: hostlist lines == merged == whitelist-status
+#   [9] guard: junk-heavy / empty sources are rejected loudly and left out,
+#       the shared hostlist is untouched; max_reject_pct tunes the limit;
+#       removing a source file is the rollback
+#   [10] lists-status --json / status --json: counters, no domain arrays
 set -u
 
 CLI=/usr/bin/wanguard-antidpi
@@ -253,4 +262,90 @@ pino2=$(ls -i "$PL" | awk '{print $1}')
 ls "$BASE"/lists/*.tmp >/dev/null 2>&1 && fail "policy temp file left behind"
 echo "POLICY-ATOMIC-OK (inode $pino1 -> $pino2)"
 
+# ======== phase 2: file domain sources (lists.d) ========
+LD=/etc/wanguard-antidpi/lists.d
+[ -d "$LD" ] || fail "package does not ship $LD"
+[ "$(ls -ld "$LD" | cut -c1-10)" = "drwxr-xr-x" ] || fail "$LD mode $(ls -ld "$LD" | cut -c1-10), want drwxr-xr-x"
+
+# back to the manual whitelist of [1]: no policy, two UCI domains
+uci -q delete wanguard-antidpi.pol_media
+uci -q delete wanguard-antidpi.list_media
+{
+	echo "delete wanguard-antidpi.whitelist.domains"
+	echo "add_list wanguard-antidpi.whitelist.domains='example.com'"
+	echo "add_list wanguard-antidpi.whitelist.domains='example.org'"
+} | uci batch >/dev/null
+uci commit wanguard-antidpi
+
+# ---- [6] normalisation + counters + merged render ----
+printf '%s\r\n' '# media sources' 'Video.Example.NET' 'cdn.example.net.' '' \
+	'  img.example.net  # inline comment' 'video.example.net' \
+	'0.0.0.0 ads.example.net' > "$LD/media.list"
+printf '%s\n' 'shop.example.io' 'pay.example.io' '*.wild.example.io' > "$LD/shop.list"
+"$CLI" whitelist-refresh >/dev/null 2>"$W/err.txt" || fail "whitelist-refresh with sources failed: $(cat "$W/err.txt")"
+printf '%s\n' cdn.example.net example.com example.org img.example.net pay.example.io shop.example.io video.example.net \
+	| cmp -s - "$HOSTLIST" || fail "merged hostlist with sources:
+$(cat "$HOSTLIST")"
+grep -q 'lists.d/media.list rejected e.g.: 0.0.0.0 ads.example.net' "$W/err.txt" \
+	|| fail "refresh did not report the rejected hosts-format line: $(cat "$W/err.txt")"
+"$CLI" lists-status > "$W/ls.txt" || fail "lists-status exited nonzero"
+grep -q '^media.list: ok lines=5 accepted=3 rejected=1 duplicates=1 ' "$W/ls.txt" || fail "media.list counters: $(cat "$W/ls.txt")"
+grep -q '^shop.list: ok lines=3 accepted=2 rejected=1 duplicates=0 ' "$W/ls.txt" || fail "shop.list counters: $(cat "$W/ls.txt")"
+echo "SOURCES-MERGE-OK (CRLF/case/trailing dot/comments normalised, junk counted)"
+
+# ---- [7] golden: file sources never touch the argv ----
+"$CLI" engine-cmdline > "$W/cl-files.txt" 2>"$W/err.txt" || fail "engine-cmdline with sources exited nonzero"
+cmp -s "$W/cl-files.txt" "$FIX/golden-cmdline-whitelist.txt" \
+	|| fail "engine-cmdline changed with file sources:
+$(diff "$FIX/golden-cmdline-whitelist.txt" "$W/cl-files.txt")"
+echo "GOLDEN-FILES-OK"
+
+# ---- [8] gate: 10k source -> file lines == merged == status ----
+awk 'BEGIN { for (i = 0; i < 10000; i++) printf "n%d.bulk%d.example.com\n", i, i % 97 }' > "$LD/bulk.list"
+t0=$(date +%s)
+"$CLI" whitelist-refresh >/dev/null 2>"$W/err.txt" || fail "whitelist-refresh (10k) failed: $(cat "$W/err.txt")"
+t1=$(date +%s)
+want=$((10000 + 7))
+got=$(grep -c . "$HOSTLIST")
+[ "$got" = "$want" ] || fail "10k gate: hostlist has $got lines, want $want"
+"$CLI" whitelist-status > "$W/ws.txt"
+grep -qx "merged: $want unique host(s)" "$W/ws.txt" || fail "10k gate: whitelist-status merged: $(grep merged "$W/ws.txt")"
+grep -qx "file: present ($want hosts)" "$W/ws.txt" || fail "10k gate: whitelist-status file: $(grep '^file' "$W/ws.txt")"
+grep -q "^files: 3 source(s) in $LD, 3 accepted, 0 rejected" "$W/ws.txt" || fail "whitelist-status files line: $(grep '^files' "$W/ws.txt")"
+echo "GATE-10K-OK (file == merged == status == $want, refresh $((t1 - t0))s)"
+
+# ---- [9] guard: a broken source is left out, the rest stays ----
+cp "$HOSTLIST" "$W/before.hosts"
+printf '%s\n' 'good.example.dev' '0.0.0.0 a.example.dev' '0.0.0.0 b.example.dev' 'http://c.example.dev/' > "$LD/junk.list"
+: > "$LD/empty.list"
+"$CLI" whitelist-refresh >/dev/null 2>"$W/err.txt" || fail "a broken source must not fail the refresh: $(cat "$W/err.txt")"
+cmp -s "$W/before.hosts" "$HOSTLIST" || fail "a rejected source changed the shared hostlist"
+grep -q 'lists.d/junk.list: 1 accepted, 3 rejected.*SOURCE REJECTED (75% of entries rejected (limit 50%))' "$W/err.txt" \
+	|| fail "junk source not rejected loudly: $(cat "$W/err.txt")"
+grep -q 'lists.d/empty.list: .*SOURCE REJECTED (no entries)' "$W/err.txt" || fail "empty source not rejected loudly"
+uci set wanguard-antidpi.whitelist.max_reject_pct='80'
+uci commit wanguard-antidpi
+"$CLI" whitelist-refresh >/dev/null 2>&1 || fail "refresh with max_reject_pct=80 failed"
+grep -qx 'good.example.dev' "$HOSTLIST" || fail "max_reject_pct=80 must accept junk.list (75% rejected)"
+uci delete wanguard-antidpi.whitelist.max_reject_pct
+uci commit wanguard-antidpi
+rm -f "$LD/junk.list" "$LD/empty.list"
+"$CLI" whitelist-refresh >/dev/null 2>&1
+cmp -s "$W/before.hosts" "$HOSTLIST" || fail "removing the sources did not restore the hostlist (rollback path)"
+echo "SOURCE-GUARD-OK (rejected sources isolated, threshold tunable, rollback by rm)"
+
+# ---- [10] machine surfaces: counters, never domain arrays ----
+"$CLI" lists-status --json > "$W/ls.json" || fail "lists-status --json exited nonzero"
+ucode -e "import { readfile } from 'fs'; let s = json(readfile('$W/ls.json'));
+	if (s.max_reject_pct != 50 || length(s.sources) != 3) exit(1);
+	for (let x in s.sources) if (x.domains != null) exit(2);
+	let b = filter(s.sources, (x) => x.name == 'bulk.list')[0];
+	if (b.accepted != 10000 || b.state != 'ok') exit(3);" || fail "lists-status --json shape (rc $?)"
+"$CLI" status --json > "$W/st.json" 2>/dev/null || :
+ucode -e "import { readfile } from 'fs'; let s = json(readfile('$W/st.json'));
+	let w = s.whitelist; if (w == null || length(w.sources) != 3) exit(1);
+	for (let x in w.sources) if (x.domains != null) exit(2);
+	if (length(readfile('$W/st.json')) > 200000) exit(3);" || fail "status --json whitelist.sources (rc $?)"
+echo "SURFACES-OK (lists-status/status --json carry counters only)"
+rm -f "$LD"/*.list
 echo "LISTS-TEST-OK"
