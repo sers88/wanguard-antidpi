@@ -126,7 +126,7 @@
 
 'use strict';
 
-import { access, popen, readfile, stat, writefile, unlink } from 'fs';
+import { access, popen, readfile, rename, stat, writefile, unlink } from 'fs';
 import * as uci from 'uci';
 
 const BASE = '/usr/share/wanguard-antidpi';
@@ -326,10 +326,41 @@ function load_whitelist() {
 function valid_hostname(h) {
 	// strict DNS hostname for shell exec via nslookup: letters/digits/hyphen
 	// labels, at least two labels (single labels cannot resolve via DNS
-	// anyway), 253-octet presentation limit
-	if (h == null || length(h) == 0 || length(h) > 253)
+	// anyway), 253-octet presentation limit. Character scan instead of a
+	// regex (issue #136): match() costs ~3 ms per call, which turns bulk
+	// lists into minutes; the scan is ~100x faster. Semantics are pinned to
+	// the former regex
+	//   ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.<same label>)+$
+	// by the parity corpus in tests/test-lists.sh.
+	if (type(h) != 'string')
 		return false;
-	return match(h, /^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$/) != null;
+	let n = length(h);
+	if (n == 0 || n > 253)
+		return false;
+	let labels = 1;
+	let llen = 0;   // length of the current label
+	let last = 0;   // previous char code inside the label (45 = hyphen)
+	for (let i = 0; i < n; i++) {
+		let c = ord(h, i);
+		if (c == 46) { // '.'
+			if (llen == 0 || last == 45)
+				return false;
+			labels++;
+			llen = 0;
+			last = 0;
+			continue;
+		}
+		let alnum = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+		if (!alnum && c != 45)
+			return false;
+		if (c == 45 && llen == 0)
+			return false; // a label cannot start with a hyphen
+		llen++;
+		if (llen > 63)
+			return false;
+		last = c;
+	}
+	return llen > 0 && last != 45 && labels >= 2;
 }
 
 function load_domainlists() {
@@ -1153,6 +1184,29 @@ function check_write(path, res) {
 	return res;
 }
 
+function atomic_write(path, txt, what) {
+	// engine-consumed list files (issue #136): the engine re-reads lists on
+	// mtime change / SIGHUP and an in-place write is observed half-done
+	// (spike #71: 59k/69k/81k/95k of 100k lines loaded from one write).
+	// Write a sibling temp file, verify it, make it readable for the
+	// dropped engine user, then rename() over the target - same directory,
+	// so the swap is atomic and the engine sees the old or the new list.
+	let tmp = path + '.tmp';
+	check_write(tmp, writefile(tmp, txt));
+	if (readfile(tmp) != txt) {
+		unlink(tmp);
+		die(what + ' write verification failed: ' + tmp);
+	}
+	if (system('chmod 644 ' + sh_quote(tmp)) != 0) {
+		unlink(tmp);
+		die('chmod 644 failed on ' + tmp + ' (the engine user must be able to re-read it on SIGHUP)');
+	}
+	if (!rename(tmp, path)) {
+		unlink(tmp);
+		die('rename failed: ' + tmp + ' -> ' + path);
+	}
+}
+
 function validate_mihomo(m) {
 	// `mihomo -t` with the real binary; on hosts without mihomo (test
 	// containers, package-only setups) the single-line inject is structurally
@@ -1810,13 +1864,8 @@ function whitelist_file_refresh() {
 		return;
 	}
 	system('mkdir -p ' + sh_quote(BASE));
-	check_write(HOSTLIST, writefile(HOSTLIST, txt));
-	// verify-after-write (ucode failures are silent) and keep the file
-	// world-readable: the SIGHUP-time reload runs as the dropped engine user
-	if (readfile(HOSTLIST) != txt)
-		die('hostlist write verification failed: ' + HOSTLIST);
-	if (system('chmod 644 ' + sh_quote(HOSTLIST)) != 0)
-		die('chmod 644 failed on ' + HOSTLIST + ' (the engine user must be able to re-read it on SIGHUP)');
+	// atomic swap: verify + chmod 644 on the temp file, then rename (#136)
+	atomic_write(HOSTLIST, txt, 'hostlist');
 	log('whitelist.hosts written (' + length(doms) + ' hosts)');
 }
 
@@ -1900,11 +1949,7 @@ function policy_lists_refresh() {
 		let doms = policy_list_canonical(pol.lists[li].domains);
 		let path = policy_hostlist_path(pol.lists[li].sid);
 		let txt = join_lines(doms) + '\n';
-		check_write(path, writefile(path, txt));
-		if (readfile(path) != txt)
-			die('policy list write verification failed: ' + path);
-		if (system('chmod 644 ' + sh_quote(path)) != 0)
-			die('chmod 644 failed on ' + path + ' (the engine user must be able to re-read it on SIGHUP)');
+		atomic_write(path, txt, 'policy list');
 		log('policy list ' + pol.lists[li].sid + '.hosts written (' + length(doms) + ' hosts)');
 	}
 }
