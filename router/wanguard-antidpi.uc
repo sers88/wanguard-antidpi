@@ -170,6 +170,9 @@ const CRON_TAG = 'wanguard-antidpi-tunnel-update';
 // file must stay world-readable: the HUP-time reload happens under the
 // dropped engine user.
 const HOSTLIST = BASE + '/whitelist.hosts';
+// network whitelist (issue #136 phase 3): engine --ipset file rendered from
+// whitelist.networks UNION lists.d/*.nets
+const IPSET = BASE + '/whitelist.ips';
 const INIT = '/etc/init.d/wanguard-antidpi';
 const CLI_SELF = '/usr/bin/wanguard-antidpi';
 
@@ -367,6 +370,63 @@ function valid_hostname(h) {
 	return llen > 0 && last != 45 && labels >= 2;
 }
 
+function valid_addr_entry(e) {
+	// strict 'a.b.c.d' or 'a.b.c.d/nn' - entries land inside a generated nft
+	// file, so anything unusual must be rejected, not escaped. Character
+	// scan (issue #136): bulk network lists cannot afford ~3 ms per match()
+	// call; semantics pinned to the former regex version by the parity
+	// corpus in tests/test-lists.sh (mask = digits only, <= 32; four
+	// decimal octets <= 255, no leading zeros - keeps the render canonical)
+	if (type(e) != 'string')
+		return false;
+	let n = length(e);
+	if (n == 0)
+		return false;
+	let hostlen = n;
+	let sl = index(e, '/');
+	if (sl != null && sl >= 0) {
+		if (sl + 1 >= n)
+			return false;
+		let mv = 0;
+		for (let i = sl + 1; i < n; i++) {
+			let c = ord(e, i);
+			if (c < 48 || c > 57)
+				return false;
+			mv = mv * 10 + (c - 48);
+			if (mv > 32)
+				return false;
+		}
+		hostlen = sl;
+	}
+	let parts = 0, plen = 0, val = 0, first = 0;
+	for (let i = 0; i < hostlen; i++) {
+		let c = ord(e, i);
+		if (c == 46) {
+			if (plen == 0)
+				return false;
+			parts++;
+			plen = 0;
+			val = 0;
+			continue;
+		}
+		if (c < 48 || c > 57)
+			return false;
+		if (plen == 0)
+			first = c;
+		else if (first == 48)
+			return false; // no leading zeros
+		plen++;
+		if (plen > 3)
+			return false;
+		val = val * 10 + (c - 48);
+		if (val > 255)
+			return false;
+	}
+	if (plen == 0)
+		return false;
+	return parts + 1 == 4;
+}
+
 function load_domainlists() {
 	// named domainlist sections (issue #82, design §2): `config domainlist`
 	// with an editable `name` label + a `domains` list. Soft: no sections =
@@ -413,10 +473,12 @@ function max_reject_pct() {
 	return int(v);
 }
 
-function parse_list_file(name, path, pct) {
+function parse_list_file(name, path, pct, kind) {
+	// kind 'domains' (*.list) or 'networks' (*.nets: strict IPv4 / CIDR,
+	// one per line, no case folding)
 	let st = stat(path);
 	let r = {
-		name: name, path: path, mtime: (st != null) ? st.mtime : null,
+		name: name, kind: kind, path: path, mtime: (st != null) ? st.mtime : null,
 		lines: 0, accepted: 0, rejected: 0, duplicates: 0, samples: [],
 		state: 'ok', reason: null, domains: []
 	};
@@ -437,10 +499,13 @@ function parse_list_file(name, path, pct) {
 		if (length(l) == 0)
 			continue;
 		r.lines++;
-		let d = lc(l);
-		if (length(d) > 1 && substr(d, -1) == '.')
-			d = substr(d, 0, length(d) - 1);
-		if (!valid_hostname(d)) {
+		let d = l;
+		if (kind == 'domains') {
+			d = lc(l);
+			if (length(d) > 1 && substr(d, -1) == '.')
+				d = substr(d, 0, length(d) - 1);
+		}
+		if (!((kind == 'domains') ? valid_hostname(d) : valid_addr_entry(d))) {
 			r.rejected++;
 			if (length(r.samples) < LIST_SAMPLES)
 				push(r.samples, l);
@@ -477,9 +542,10 @@ function load_list_files() {
 		let pct = max_reject_pct();
 		for (let i = 0; i < length(names); i++) {
 			let n = names[i];
-			if (length(n) < 6 || substr(n, -5) != '.list')
-				continue;
-			push(out, parse_list_file(n, LISTS_D + '/' + n, pct));
+			if (length(n) > 5 && substr(n, -5) == '.list')
+				push(out, parse_list_file(n, LISTS_D + '/' + n, pct, 'domains'));
+			else if (length(n) > 5 && substr(n, -5) == '.nets')
+				push(out, parse_list_file(n, LISTS_D + '/' + n, pct, 'networks'));
 		}
 	}
 	list_files_cache = out;
@@ -509,7 +575,32 @@ function whitelist_sources() {
 	// the unmerged hostlist source set (diagnostic-safe: NO validation here,
 	// so status surfaces can display broken configs without dying)
 	let w = load_whitelist();
-	return { enabled: w.enabled, legacy: w.domains, lists: load_domainlists(), files: load_list_files() };
+	let nets = uci.cursor().get(CONF, 'whitelist', 'networks');
+	return {
+		enabled: w.enabled, legacy: w.domains, lists: load_domainlists(), files: load_list_files(),
+		networks: (type(nets) == 'array') ? nets : []
+	};
+}
+
+function whitelist_nets_merged(src) {
+	// network whitelist (phase 3): whitelist.networks UNION accepted *.nets
+	// sources, deduped, sorted - the content of the engine --ipset file
+	let seen = {};
+	let out = [];
+	let sets = [src.networks];
+	for (let fi = 0; fi < length(src.files); fi++)
+		if (src.files[fi].kind == 'networks' && src.files[fi].state == 'ok')
+			push(sets, src.files[fi].domains);
+	for (let si = 0; si < length(sets); si++)
+		for (let i = 0; i < length(sets[si]); i++) {
+			let e = sets[si][i];
+			if (seen[e] == null) {
+				seen[e] = true;
+				push(out, e);
+			}
+		}
+	sort(out);
+	return out;
 }
 
 function whitelist_merged(src) {
@@ -525,7 +616,7 @@ function whitelist_merged(src) {
 	// file sources (#136): only accepted sources contribute
 	let files = (type(src.files) == 'array') ? src.files : [];
 	for (let fi = 0; fi < length(files); fi++)
-		if (files[fi].state == 'ok')
+		if (files[fi].kind == 'domains' && files[fi].state == 'ok')
 			push(sets, files[fi].domains);
 	for (let si = 0; si < length(sets); si++) {
 		let list = sets[si];
@@ -542,6 +633,9 @@ function whitelist_merged(src) {
 }
 
 function validate_whitelist_sources(src) {
+	for (let i = 0; i < length(src.networks); i++)
+		if (!valid_addr_entry(src.networks[i]))
+			die('whitelist.networks entry is not a strict IPv4 address or CIDR: "' + src.networks[i] + '"');
 	// loud per-source validation for the whitelist mode (render-injection
 	// safety net behind the UI's inline checks); the die message carries the
 	// source so a broken config names its list
@@ -575,31 +669,6 @@ function validate_whitelist_sources(src) {
 
 const POLICY_LISTS_DIR = BASE + '/lists';
 
-function valid_addr_entry(e) {
-	// strict 'a.b.c.d' or 'a.b.c.d/nn' - entries land inside a generated nft
-	// file, so anything unusual must be rejected, not escaped
-	if (e == null || length(e) == 0)
-		return false;
-	let host = e;
-	let sl = index(e, '/');
-	if (sl != null && sl >= 0) {
-		let mask = substr(e, sl + 1);
-		if (!match(mask, /^[0-9]+$/) || int(mask) > 32)
-			return false;
-		host = substr(e, 0, sl);
-	}
-	let parts = split(host, '.');
-	if (length(parts) != 4)
-		return false;
-	for (let i = 0; i < 4; i++) {
-		let p = parts[i];
-		if (!match(p, /^[0-9]+$/) || length(p) > 3 || int(p) > 255)
-			return false;
-		if (length(p) > 1 && substr(p, 0, 1) == '0')
-			return false; // no leading zeros: keeps the render canonical
-	}
-	return true;
-}
 
 function load_sources() {
 	// forward-source opt-in sections (issue #102): the section NAME is the
@@ -1019,10 +1088,12 @@ function engine_argv() {
 	// of silently falling back to the blanket desync
 	let src = whitelist_sources();
 	let merged = [];
+	let nets = [];
 	if (src.enabled == '1') {
 		validate_whitelist_sources(src);
 		merged = whitelist_merged(src);
-		if (length(merged) == 0)
+		nets = whitelist_nets_merged(src);
+		if (length(merged) == 0 && length(nets) == 0)
 			die('whitelist.enabled=1 but no domains are configured (whitelist.domains, every domainlist section and every accepted lists.d source are empty) - add domains or set whitelist.enabled to 0');
 	}
 	// gzipped lua is supported natively by nfqws2 (--lua-init=@<file>)
@@ -1080,8 +1151,35 @@ function engine_argv() {
 	// without policies keep the #70/#82 render byte-identical.
 	let pol = policy_render();
 	let wl_emit = (src.enabled == '1' && length(strategy) > 0);
-	if (wl_emit && (pol == null || length(pol.blocks) == 0))
-		push(a, '--hostlist=' + HOSTLIST);
+	// the catch-all words. Whitelist mode binds every strategy profile to
+	// the whitelist (the binding is per profile, re-emitted after each
+	// internal --new). Network whitelist (issue #136 phase 3, spike #71 P5):
+	// ipset and hostlist in ONE profile are AND, so networks get their own
+	// copy of the strategy profiles bound to --ipset, emitted BEFORE the
+	// hostlist copy - first match gives the OR, and the ipset copy also
+	// reaches SNI-less flows. No networks = the #70/#82 render, byte-identical.
+	let bind = function(word) {
+		let w = [word];
+		for (let i = 0; i < length(strategy); i++) {
+			push(w, strategy[i]);
+			if (strategy[i] == '--new' && i + 1 < length(strategy))
+				push(w, word);
+		}
+		return w;
+	};
+	let ca = strategy;
+	if (wl_emit) {
+		ca = [];
+		if (length(nets) > 0)
+			ca = bind('--ipset=' + IPSET);
+		if (length(merged) > 0) {
+			if (length(ca) > 0)
+				push(ca, '--new');
+			let hw = bind('--hostlist=' + HOSTLIST);
+			for (let i = 0; i < length(hw); i++)
+				push(ca, hw[i]);
+		}
+	}
 	// the policy blocks, then the catch-all, joined with --new separators.
 	// The FIRST block continues the base segment (base words carry no
 	// desync/filter words of their own - the spike-75 §1.2 and the #70
@@ -1098,18 +1196,13 @@ function engine_argv() {
 				push(a, bw[wi]);
 		}
 	}
-	// strategy words verbatim: one word = one argv word (the shell word-split
-	// contract is gone with the ucode base)
-	for (let i = 0; i < length(strategy); i++) {
-		if (i == 0 && (pol != null && length(pol.blocks) > 0)) {
-			push(a, '--new');
-			if (wl_emit)
-				push(a, '--hostlist=' + HOSTLIST);
-		}
-		push(a, strategy[i]);
-		if (wl_emit && strategy[i] == '--new' && i + 1 < length(strategy))
-			push(a, '--hostlist=' + HOSTLIST);
-	}
+	// catch-all words verbatim: one word = one argv word (the shell
+	// word-split contract is gone with the ucode base); after policy blocks
+	// the catch-all starts its own segment
+	if (length(ca) > 0 && pol != null && length(pol.blocks) > 0)
+		push(a, '--new');
+	for (let i = 0; i < length(ca); i++)
+		push(a, ca[i]);
 	return a;
 }
 
@@ -1947,8 +2040,39 @@ function cmd_tunnel_status() {
 //     file)
 // ---------------------------------------------------------------------------
 
+function whitelist_ipset_refresh(src) {
+	// network whitelist file (#136 phase 3): rendered while whitelist mode
+	// is on and the merged network set is non-empty, removed otherwise (the
+	// argv binds --ipset only in that case - a stale file is never read)
+	let nets = (src.enabled == '1') ? whitelist_nets_merged(src) : [];
+	if (length(nets) == 0) {
+		if (dryrun()) {
+			if (access(IPSET, 'r'))
+				print('DRYRUN: would remove ' + IPSET + ' (no network whitelist)\n');
+			return;
+		}
+		if (access(IPSET, 'r')) {
+			unlink(IPSET);
+			log('no network whitelist - removed ' + IPSET);
+		}
+		return;
+	}
+	if (dryrun()) {
+		print('DRYRUN: would write ' + IPSET + ' (' + length(nets) + ' networks)\n');
+		return;
+	}
+	system('mkdir -p ' + sh_quote(BASE));
+	atomic_write(IPSET, join_lines(nets) + '\n', 'network list');
+	log('whitelist.ips written (' + length(nets) + ' networks)');
+}
+
 function whitelist_file_refresh() {
 	let src = whitelist_sources();
+	if (src.enabled == '1') {
+		validate_whitelist_sources(src);
+		report_list_files(src.files);
+	}
+	whitelist_ipset_refresh(src);
 	if (src.enabled != '1') {
 		if (dryrun()) {
 			print('DRYRUN: whitelist mode off (enabled=' + ((src.enabled == null) ? '0' : src.enabled) +
@@ -1965,8 +2089,6 @@ function whitelist_file_refresh() {
 	}
 	// whitelist mode (#82): validate every source loudly, then render the
 	// merged set (legacy whitelist.domains UNION domainlist sections)
-	validate_whitelist_sources(src);
-	report_list_files(src.files);
 	let doms = whitelist_merged(src);
 	if (length(doms) == 0) {
 		// enabled with an empty source set: the rendered argv still carries
@@ -2143,6 +2265,8 @@ function cmd_whitelist_status() {
 		if (src.files[fi].state == 'ok') fa++; else fr++;
 	print('files: ' + length(src.files) + ' source(s) in ' + LISTS_D + ', ' + fa + ' accepted, ' + fr + ' rejected\n');
 	print('merged: ' + length(merged) + ' unique host(s)\n');
+	print('networks: ' + length(whitelist_nets_merged(src)) + ' unique network(s)' +
+		(access(IPSET, 'r') ? ', file present' : ', file absent') + '\n');
 	if (access(HOSTLIST, 'r')) {
 		let lines = split(readfile(HOSTLIST), '\n');
 		let n = 0;
@@ -2248,6 +2372,7 @@ function status_engine_info() {
 	let argv = engine_argv();
 	let newc = 0;
 	let lists = [];
+	let ipsets = [];
 	let seen = {};
 	for (let i = 0; i < length(argv); i++) {
 		if (argv[i] == '--new')
@@ -2255,6 +2380,10 @@ function status_engine_info() {
 		if (substr(argv[i], 0, 11) == '--hostlist=' && seen[argv[i]] == null) {
 			seen[argv[i]] = true;
 			push(lists, substr(argv[i], 11));
+		}
+		if (substr(argv[i], 0, 8) == '--ipset=' && seen[argv[i]] == null) {
+			seen[argv[i]] = true;
+			push(ipsets, substr(argv[i], 8));
 		}
 	}
 	// no strategy words at all = the graceful no-op (zero profiles); each
@@ -2318,6 +2447,7 @@ function status_engine_info() {
 		policies: (pol == null) ? 0 : length(pol.blocks),
 		policy_sections: psections,
 		hostlists: lists,
+		ipsets: ipsets,
 		running_argv: (pid != null) ? status_proc_cmdline(pid) : null
 	};
 }
@@ -2854,9 +2984,10 @@ function cmd_events() {
 }
 
 function apply_argv_without_hostlist(a) {
+	// list bindings stripped: --hostlist= and the network --ipset= (#136)
 	let r = [];
 	for (let i = 0; i < length(a); i++)
-		if (substr(a[i], 0, 11) != '--hostlist=')
+		if (substr(a[i], 0, 11) != '--hostlist=' && substr(a[i], 0, 8) != '--ipset=')
 			push(r, a[i]);
 	return r;
 }
@@ -3847,7 +3978,7 @@ function status_probe_strategy_argv() {
 		let ln = trim(lines[i]);
 		if (ln == '' || ln == ENGINE)
 			continue;
-		if (substr(ln, 0, 11) == '--hostlist=')
+		if (substr(ln, 0, 11) == '--hostlist=' || substr(ln, 0, 8) == '--ipset=')
 			continue;
 		push(argv, ln);
 	}
@@ -4087,6 +4218,22 @@ function apply_running_argv() {
 	for (let i = 1; i < length(argv); i++)
 		push(r, argv[i]);
 	return r;
+}
+
+function wl_files_snapshot() {
+	// content of both whitelist files (hostlist + network ipset, #136) for
+	// the apply change detection: a content change = SIGHUP reload
+	let h = access(HOSTLIST, 'r') ? readfile(HOSTLIST) : '<absent>';
+	let i = access(IPSET, 'r') ? readfile(IPSET) : '<absent>';
+	return h + '\u0000' + i;
+}
+
+function apply_ipset_wouldbe() {
+	let src = whitelist_sources();
+	if (src.enabled != '1')
+		return null;
+	let nets = whitelist_nets_merged(src);
+	return (length(nets) == 0) ? null : join_lines(nets) + '\n';
 }
 
 function apply_hostlist_wouldbe() {
@@ -4367,8 +4514,9 @@ function cmd_apply() {
 	if (dryrun()) {
 		let cur = access(HOSTLIST, 'r') ? readfile(HOSTLIST) : null;
 		let wouldbe = apply_hostlist_wouldbe();
+		let ipcur = access(IPSET, 'r') ? readfile(IPSET) : null;
 		let polchanged = (policy_lists_disk_state() != policy_lists_wouldbe_state());
-		let d = apply_engine_decision((cur != wouldbe) || polchanged);
+		let d = apply_engine_decision((cur != wouldbe) || (ipcur != apply_ipset_wouldbe()) || polchanged);
 		print('DRYRUN: would ensure the routing-mark integration\n');
 		print('DRYRUN: would update the tunnel exclusion set (' + length(load_tunnel().tunnel_hosts) + ' host(s) configured)\n');
 		print('DRYRUN: would apply nft table inet ' + TABLE + '\n');
@@ -4419,7 +4567,7 @@ function cmd_apply() {
 	// [4] hostlist render + change detection for the engine step (the
 	// whitelist file AND every referenced policy list file - a list content
 	// change reloads via SIGHUP, an argv change restarts)
-	let file_before = access(HOSTLIST, 'r') ? readfile(HOSTLIST) : null;
+	let file_before = wl_files_snapshot();
 	let polstate_before = policy_lists_disk_state();
 	if (apply_child('whitelist-refresh', want_json) != 0) {
 		steps.whitelist = 'failed';
@@ -4429,7 +4577,7 @@ function cmd_apply() {
 		if (!want_json)
 			print('apply: whitelist: refreshed\n');
 	}
-	let file_after = access(HOSTLIST, 'r') ? readfile(HOSTLIST) : null;
+	let file_after = wl_files_snapshot();
 	let polstate_after = policy_lists_disk_state();
 	let file_changed = (file_before != file_after) || (polstate_before != polstate_after);
 

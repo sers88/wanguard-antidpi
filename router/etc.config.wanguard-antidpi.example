@@ -117,6 +117,14 @@ config whitelist 'whitelist'
 	# its entries), is left out loudly - it never empties or poisons the list.
 	# Inspect with: wanguard-antidpi lists-status [--json]
 	#	option max_reject_pct '50'
+	#
+	# Network whitelist (issue #136): strict IPv4 addresses / CIDRs, plus
+	# lists.d/*.nets files (same per-source guard). Desync then also applies
+	# to these destinations - including flows without an SNI (plain IP
+	# services) - via an extra --ipset copy of the strategy profiles that is
+	# matched before the hostlist copy. Without networks the render is
+	# unchanged.
+	#	list networks '203.0.113.0/24'
 
 # ---- named domain lists (issue #82) ----
 # Additional sources for the same hostlist file: every `config domainlist`

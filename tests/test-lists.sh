@@ -1,8 +1,9 @@
 #!/bin/sh
 # tests/test-lists.sh - bulk whitelist groundwork (issue #136, phase 1).
-# Runs INSIDE an OpenWrt container, no capabilities needed:
+# Runs INSIDE an OpenWrt container; the live part [13] needs NET_ADMIN and an
+# NFQUEUE-capable kernel (skipped loudly otherwise):
 #
-#   docker run --rm -v <out>:/out:ro -v <tests>:/tests:ro \
+#   docker run --rm --cap-add NET_ADMIN -v <out>:/out:ro -v <tests>:/tests:ro \
 #     openwrt/rootfs:x86_64-25.12.6 sh /tests/test-lists.sh
 #
 # Matrix:
@@ -28,6 +29,13 @@
 #       the shared hostlist is untouched; max_reject_pct tunes the limit;
 #       removing a source file is the rollback
 #   [10] lists-status --json / status --json: counters, no domain arrays
+# Phase 3 (network whitelist: whitelist.networks + lists.d/*.nets):
+#   [11] address classifier parity (scan vs the former regex)
+#   [12] render: an --ipset copy of the strategy profiles BEFORE the
+#        hostlist copy, .nets sources + guard, networks-only mode, golden
+#        restored without networks
+#   [13] live (NET_ADMIN + NFQUEUE): an SNI-less flow to a listed network is
+#        desynced, outside passes; listed hosts still desync (OR)
 set -u
 
 CLI=/usr/bin/wanguard-antidpi
@@ -348,4 +356,190 @@ ucode -e "import { readfile } from 'fs'; let s = json(readfile('$W/st.json'));
 	if (length(readfile('$W/st.json')) > 200000) exit(3);" || fail "status --json whitelist.sources (rc $?)"
 echo "SURFACES-OK (lists-status/status --json carry counters only)"
 rm -f "$LD"/*.list
+
+# ======== phase 3: network whitelist (engine --ipset blocks) ========
+IPSET=$BASE/whitelist.ips
+
+# ---- [11] address classifier parity against the shipped function ----
+sed -n '/^function valid_addr_entry(e) {$/,/^}$/p' "$CLI" > "$W/addr.uc"
+[ -s "$W/addr.uc" ] || fail "valid_addr_entry() not found in $CLI"
+cat > "$W/addr-parity.uc" <<'EOF'
+function regex_addr(e) {
+	if (e == null || length(e) == 0)
+		return false;
+	let host = e;
+	let sl = index(e, '/');
+	if (sl != null && sl >= 0) {
+		let mask = substr(e, sl + 1);
+		if (!match(mask, /^[0-9]+$/) || int(mask) > 32)
+			return false;
+		host = substr(e, 0, sl);
+	}
+	let parts = split(host, '.');
+	if (length(parts) != 4)
+		return false;
+	for (let i = 0; i < 4; i++) {
+		let p = parts[i];
+		if (!match(p, /^[0-9]+$/) || length(p) > 3 || int(p) > 255)
+			return false;
+		if (length(p) > 1 && substr(p, 0, 1) == '0')
+			return false;
+	}
+	return true;
+}
+let fixed = [
+	'1.2.3.4', '0.0.0.0', '255.255.255.255', '10.0.0.0/8', '203.0.113.0/24',
+	'1.2.3.4/0', '1.2.3.4/32', '1.2.3.4/33', '1.2.3.4/', '1.2.3.4/x',
+	'1.2.3.4/08', '1.2.3.4/032', '01.2.3.4', '1.2.3.04', '256.1.1.1',
+	'1.2.3', '1.2.3.4.5', '1..3.4', '.1.2.3', '1.2.3.', '1234.1.1.1',
+	' 1.2.3.4', '1.2.3.4 ', '1.2.3.4\r', '::1', '::1/128', 'a.b.c.d',
+	'1.2.3.4/24/8', '', '/24', '-1.2.3.4', '1.2.3.4/-1', '999.999.999.999'
+];
+let bad = 0;
+function check(h) {
+	let a = valid_addr_entry(h), b = regex_addr(h);
+	if (a !== b) {
+		bad++;
+		if (bad <= 10)
+			print(sprintf('MISMATCH %J scan=%J regex=%J\n', h, a, b));
+	}
+}
+for (let i = 0; i < length(fixed); i++)
+	check(fixed[i]);
+let seed = 71;
+function rand() { seed = (seed * 1103515245 + 12345) % 2147483648; return seed >> 8; }
+let alpha = '0123456789./ x';
+for (let i = 0; i < 5000; i++) {
+	let n = 1 + (rand() % 18);
+	let s = '';
+	for (let j = 0; j < n; j++)
+		s = s + substr(alpha, rand() % length(alpha), 1);
+	check(s);
+}
+print(sprintf('ADDR-PARITY corpus=%d mismatches=%d\n', length(fixed) + 5000, bad));
+exit(bad > 0 ? 1 : 0);
+EOF
+cat "$W/addr.uc" "$W/addr-parity.uc" > "$W/addr-run.uc"
+ucode "$W/addr-run.uc" || fail "address classifier parity broken"
+
+# ---- [12] render: ipset copy of the strategy BEFORE the hostlist copy ----
+{
+	echo "delete wanguard-antidpi.engine.nfqws2_opt"
+	echo "add_list wanguard-antidpi.engine.nfqws2_opt='--filter-tcp=443'"
+	echo "add_list wanguard-antidpi.engine.nfqws2_opt='--payload=tls_client_hello'"
+	echo "add_list wanguard-antidpi.engine.nfqws2_opt='--lua-desync=multisplit:pos=2'"
+	echo "add_list wanguard-antidpi.whitelist.networks='203.0.113.0/24'"
+} | uci batch >/dev/null
+uci commit wanguard-antidpi
+"$CLI" engine-cmdline > "$W/cl-nets.txt" 2>"$W/err.txt" || fail "engine-cmdline with networks failed: $(cat "$W/err.txt")"
+{ head -n 6 "$FIX/golden-cmdline-whitelist.txt"
+  printf '%s\n' "--ipset=$IPSET" --filter-tcp=443 --payload=tls_client_hello --lua-desync=multisplit:pos=2 --new
+  tail -n +7 "$FIX/golden-cmdline-whitelist.txt"; } > "$W/cl-nets-want.txt"
+cmp -s "$W/cl-nets.txt" "$W/cl-nets-want.txt" || fail "network render:
+$(diff "$W/cl-nets-want.txt" "$W/cl-nets.txt")"
+printf '198.51.100.7\n# comment\n198.51.100.0/25\n203.0.113.0/24\n' > "$LD/office.nets"
+"$CLI" whitelist-refresh >/dev/null 2>"$W/err.txt" || fail "refresh with networks failed: $(cat "$W/err.txt")"
+printf '%s\n' 198.51.100.0/25 198.51.100.7 203.0.113.0/24 | cmp -s - "$IPSET" || fail "whitelist.ips content: $(cat "$IPSET")"
+[ "$(ls -l "$IPSET" | cut -c1-10)" = "-rw-r--r--" ] || fail "whitelist.ips mode"
+"$CLI" lists-status | grep -q '^office.nets: ok lines=3 accepted=3 rejected=0' || fail "office.nets counters: $("$CLI" lists-status)"
+printf '10.1.1.1\n::1\nfoo\nhost.example\n' > "$LD/bad.nets"
+"$CLI" whitelist-refresh >/dev/null 2>"$W/err.txt" || fail "a broken .nets source must not fail the refresh"
+grep -q 'lists.d/bad.nets: 1 accepted, 3 rejected.*SOURCE REJECTED' "$W/err.txt" || fail "bad.nets not rejected loudly: $(cat "$W/err.txt")"
+grep -qx '10.1.1.1' "$IPSET" && fail "a rejected .nets source leaked into whitelist.ips"
+rm -f "$LD/bad.nets"
+uci add_list wanguard-antidpi.whitelist.networks='10.0.0.300'
+uci commit wanguard-antidpi
+"$CLI" engine-cmdline >/dev/null 2>"$W/err.txt" && fail "an invalid whitelist.networks entry must fail the render"
+grep -q 'whitelist.networks entry is not a strict IPv4' "$W/err.txt" || fail "named network validation: $(cat "$W/err.txt")"
+uci del_list wanguard-antidpi.whitelist.networks='10.0.0.300'
+uci commit wanguard-antidpi
+# networks-only whitelist: no domains anywhere -> ipset copy only, no hostlist file
+uci -q delete wanguard-antidpi.whitelist.domains
+uci commit wanguard-antidpi
+"$CLI" whitelist-refresh >/dev/null 2>&1 || fail "networks-only refresh failed"
+[ -f "$HOSTLIST" ] && fail "networks-only mode left a hostlist file behind"
+"$CLI" engine-cmdline > "$W/cl-netonly.txt" || fail "networks-only render failed"
+grep -q -- '--hostlist=' "$W/cl-netonly.txt" && fail "networks-only render must not bind --hostlist"
+[ "$(grep -c -- "--ipset=$IPSET" "$W/cl-netonly.txt")" = "1" ] || fail "networks-only render: $(cat "$W/cl-netonly.txt")"
+# no networks -> the file goes, the argv is the golden again
+uci add_list wanguard-antidpi.whitelist.domains='example.com'
+uci add_list wanguard-antidpi.whitelist.domains='example.org'
+uci -q delete wanguard-antidpi.whitelist.networks
+uci commit wanguard-antidpi
+rm -f "$LD/office.nets"
+"$CLI" whitelist-refresh >/dev/null 2>&1
+[ -f "$IPSET" ] && fail "whitelist.ips left behind without networks"
+"$CLI" engine-cmdline | cmp -s - "$FIX/golden-cmdline-whitelist.txt" || fail "argv is not the golden after dropping networks"
+echo "NETWORK-RENDER-OK (ipset copy before hostlist copy, sources, guard, networks-only, golden restore)"
+
+# ---- [13] live (NFQUEUE): an SNI-less flow is caught by the ipset block ----
+LIVE=1
+nft add table inet probe136 2>/dev/null || LIVE=0
+if [ "$LIVE" = 1 ]; then
+	nft add chain inet probe136 e '{ type filter hook postrouting priority 400; }' 2>/dev/null || LIVE=0
+	nft add rule inet probe136 e ip daddr 192.0.2.1 counter queue num 305 bypass 2>/dev/null || LIVE=0
+fi
+nft delete table inet probe136 2>/dev/null
+if [ "$LIVE" != 1 ]; then
+	echo "NETWORK-LIVE-SKIP (no NET_ADMIN / NFQUEUE here - run with --cap-add NET_ADMIN)"
+else
+	apk add tcpdump openssl-util >/dev/null 2>&1 || fail "apk tcpdump/openssl-util"
+	IN=8.8.100.10
+	OUT=8.8.100.20
+	for a in $IN $OUT; do ip addr add "$a/32" dev lo 2>/dev/null || :; done
+	openssl req -x509 -newkey rsa:2048 -keyout "$W/k.pem" -out "$W/c.pem" -days 1 -nodes -subj /CN=sink >/dev/null 2>&1
+	for a in $IN $OUT; do
+		openssl s_server -accept "$a:443" -cert "$W/c.pem" -key "$W/k.pem" -www -quiet >/dev/null 2>&1 &
+		echo $! >> "$W/sinks.pid"
+	done
+	nft -f - <<'NFT'
+table inet t136 {
+	chain out {
+		type filter hook output priority mangle; policy accept;
+		meta mark & 0x40000000 == 0 ip daddr 8.8.100.0/24 tcp dport 443 meta mark set 0x10000000
+	}
+	chain post {
+		type filter hook postrouting priority srcnat; policy accept;
+		meta mark & 0x10000000 != 0 meta mark & 0x40000000 == 0 tcp dport 443 counter queue num 300 bypass
+	}
+}
+NFT
+	uci -q delete wanguard-antidpi.whitelist.domains
+	uci add_list wanguard-antidpi.whitelist.domains='hit.example'
+	uci add_list wanguard-antidpi.whitelist.networks="$IN/32"
+	uci commit wanguard-antidpi
+	"$CLI" whitelist-refresh >/dev/null 2>&1 || fail "live: refresh failed"
+	set -- $("$CLI" engine-cmdline)
+	prog=$1; shift
+	"$prog" "$@" > "$W/eng.log" 2>&1 &
+	ENG=$!
+	i=0
+	while [ "$i" -lt 20 ] && ! grep -q 'binding this socket to queue' "$W/eng.log"; do sleep 1; i=$((i + 1)); done
+	kill -0 "$ENG" 2>/dev/null || fail "live: engine died: $(tail -n 3 "$W/eng.log")"
+	grep -q "Loaded 1 ip/subnets from $IPSET" "$W/eng.log" || fail "live: engine did not load the ipset: $(grep -E 'Load' "$W/eng.log")"
+	first_len() { # first_len <ip> <openssl s_client sni args...>
+		ip=$1; shift
+		tcpdump -i lo -nn -l "dst host $ip and tcp dst port 443" > "$W/cap.txt" 2>&1 &
+		tp=$!
+		sleep 1
+		echo Q | openssl s_client -connect "$ip:443" "$@" > "$W/sc.out" 2>&1
+		sleep 1
+		kill "$tp" 2>/dev/null; wait "$tp" 2>/dev/null
+		grep -E '^[0-9]{2}:[0-9]{2}:' "$W/cap.txt" | grep -oE 'length [0-9]+' | grep -oE '[0-9]+$' | grep -v '^0$' | head -n 1
+	}
+	NOSNI_IN=$(first_len $IN -noservername)
+	NOSNI_OUT=$(first_len $OUT -noservername)
+	HIT_OUT=$(first_len $OUT -servername hit.example)
+	MISS_OUT=$(first_len $OUT -servername nope.example)
+	echo "live first segments: nosni-in=$NOSNI_IN nosni-out=$NOSNI_OUT hit-out=$HIT_OUT miss-out=$MISS_OUT (2 = desynced)"
+	kill -9 "$ENG" 2>/dev/null
+	for p in $(cat "$W/sinks.pid"); do kill "$p" 2>/dev/null; done
+	nft delete table inet t136 2>/dev/null
+	[ "$NOSNI_IN" = "2" ] || fail "live: an SNI-less flow to a whitelisted network must be desynced (first segment $NOSNI_IN)"
+	[ -n "$NOSNI_OUT" ] && [ "$NOSNI_OUT" -gt 500 ] || fail "live: an SNI-less flow outside the networks must pass unmodified ($NOSNI_OUT)"
+	[ "$HIT_OUT" = "2" ] || fail "live: a whitelisted host outside the networks must still be desynced by the hostlist block ($HIT_OUT)"
+	[ -n "$MISS_OUT" ] && [ "$MISS_OUT" -gt 500 ] || fail "live: a host in neither list must pass unmodified ($MISS_OUT)"
+	echo "NETWORK-LIVE-OK (ipset block reaches SNI-less flows, hostlist block keeps the domains: OR by first match)"
+fi
+
 echo "LISTS-TEST-OK"
