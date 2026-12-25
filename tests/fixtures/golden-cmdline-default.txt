@@ -1,0 +1,6 @@
+/usr/bin/nfqws2
+--qnum=300
+--fwmark=0x40000000
+--user=daemon
+--lua-init=@/usr/share/wanguard-antidpi/lua/zapret-lib.lua.gz
+--lua-init=@/usr/share/wanguard-antidpi/lua/zapret-antidpi.lua.gz
