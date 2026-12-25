@@ -51,7 +51,7 @@ options live in this section, issue #62):
 | mihomo | proxy core; with `routing-mark 0x10000000` its own DIRECT egress is the add-on's scope (the CLI installs the mark idempotently, #60) |
 | nftables (`table inet wanguard_antidpi`) | own table: output `predefrag` @ -401 (engine mark `notrack`, #68) + postrouting @ 101, `meta mark 0x10000000 queue flags bypass to <qnum>`; never touches wanguard / fw4 tables (final rule set: #61, notrack: #68) |
 | nfqws2 (zapret2) | desync engine, single instance, `--qnum=<qnum>`, gzipped lua strategies loaded via `--lua-init=@`; graceful no-op when the strategy is empty |
-| wanguard-antidpi (CLI) | single control surface: version, engine-version, engine-cmdline, nft-render/apply/flush, mark-install/ensure/remove/status, tunnel-update/status, cron-install/remove, whitelist-refresh/reload, presets (the #127 strategy library catalog), profile/domainlist/policy rendering, explain (the #129 coverage precheck), probe start/report/cancel (the #129 effectiveness probe job), status/events/apply (the LuCI page's surfaces); DRYRUN-aware |
+| wanguard-antidpi (CLI) | single control surface: version, engine-version, engine-cmdline, nft-render/apply/flush, mark-install/ensure/remove/status, tunnel-update/status, cron-install/remove, whitelist-refresh/reload/status, lists-status (#136 file sources), presets (the #127 strategy library catalog), profile/domainlist/policy rendering, explain (the #129 coverage precheck), probe start/report/cancel (the #129 effectiveness probe job), status/events/apply (the LuCI page's surfaces); DRYRUN-aware |
 | LuCI page (#75-#88) | `luci-app-wanguard-antidpi`: one view (six sub-tabs) over the CLI surfaces and staged UCI; menu.d + rpcd ACL + /www resources (section 7) |
 | resolver updater (#62) | `tunnel-update`: nslookup per `tunnel_hosts` entry, maintains `tunnel.proxy_resolved` in UCI with per-IP expiry (state file), re-applies the table only when the set changed and the table lives |
 | procd init | ensure the mihomo mark (non-fatal) -> refresh the tunnel set (non-fatal) -> apply table -> ensure cron line -> engine instance (respawn 3600 5 0, stdout/stderr to syslog); stop = kill -> drop cron line -> flush table |
@@ -260,21 +260,33 @@ Data model:
 
 - input: `whitelist.enabled` (`1` = whitelist mode; only the literal `1`
   enables), `whitelist.domains` (strict DNS names, no wildcards - the engine
-  matches by suffix with subdomains auto applying)
+  matches by suffix with subdomains auto applying), the named domainlists
+  (3.5), the file sources `/etc/wanguard-antidpi/lists.d/*.list` (3.4.1) and
+  the network whitelist `whitelist.networks` + `lists.d/*.nets` (3.4.2)
 - output: `/usr/share/wanguard-antidpi/whitelist.hosts` (machine-managed:
   one domain per line, LF, deduped, canonical order, 0644 - the SIGHUP-time
-  reload runs under the dropped engine user)
+  reload runs under the dropped engine user) and, with networks configured,
+  `/usr/share/wanguard-antidpi/whitelist.ips` (same conventions)
 - blanket mode (`enabled=0` or no section): file removed, argv unchanged -
   byte-identical to the pre-#70 golden
 
 Render algorithm (`whitelist-refresh`):
 
-1. validate every domain (strict hostname check - the file is engine-parsed,
-   render-injection safety); `enabled=1` with an empty list dies loudly (a
-   half-enabled config must not silently fall back to blanket desync)
-2. dedupe + sort, one host per line, single trailing LF
-3. write + verify-after-write (ucode write failures are silent) + chmod 644
-4. whitelist mode off or empty -> the file is removed (idempotent)
+1. validate every UCI domain (strict hostname check - the file is
+   engine-parsed, render-injection safety; a character scan, not a regex:
+   ucode `match()` costs ~3 ms per call, #136); `enabled=1` with no domain
+   and no network anywhere dies loudly (a half-enabled config must not
+   silently fall back to blanket desync - see the empty-file fact below)
+2. merge UCI + accepted file sources, dedupe + sort, one host per line,
+   single trailing LF
+3. atomic swap (#136): write `<file>.tmp` -> verify-after-write (ucode write
+   failures are silent) -> chmod 644 -> `rename()` over the target. The
+   engine re-reads lists while they change, and an in-place write is
+   observed half-done (spike #71: 59k/69k/81k/95k of 100k lines loaded from
+   one write); after the rename it sees the old or the new list, never a
+   torn one
+4. whitelist mode off or no domains -> the hostlist file is removed
+   (idempotent); the same for `whitelist.ips` without networks
 
 Engine argv (`engine-cmdline`): `--hostlist=<file>` is emitted per PROFILE -
 before the first strategy word and after every `--new` separator - when
@@ -287,10 +299,54 @@ file fails the start loudly instead of silently desyncing everything.
 
 Engine facts (verified in the container against the pinned binary):
 the hostlist binds per profile ("profile N include hostlist"); a missing
-hostlist file keeps the engine from starting; an empty file starts fine but
-matches nothing (never produced here - see render step 1); there is no mtime
-auto-reload, lists are re-read on SIGHUP ("Lists will be reloaded") without
-dropping the queue or live connections.
+hostlist file keeps the engine from starting. Corrected by spike #71 (v1.0.7,
+the earlier #70 notes were wrong on two points): an EMPTY hostlist file makes
+the profile match EVERYTHING - blanket desync, fail-open - which is why the
+render never writes one (step 1/4) and a rejected file source can never
+empty the list (3.4.1); and the engine DOES auto-reload a list when its
+mtime changes. SIGHUP ("Lists will be reloaded") forces the re-read at once
+and stays the documented trigger; neither path drops the queue or live
+connections.
+
+### 3.4.1 File domain sources (#136)
+
+Bulk lists live as files next to the UCI core: `/etc/wanguard-antidpi/
+lists.d/*.list` (the package owns the directory, 0755; the user owns the
+files). They merge into the same `whitelist.hosts`, so the engine argv does
+not change (golden-neutral) and a content change is a SIGHUP reload.
+
+- format: one hostname per line; `#` starts a comment, blank lines are
+  skipped, CR/whitespace stripped, names lowercased, one trailing dot
+  dropped; duplicates are counted and merged
+- anything else (hosts-file `0.0.0.0 name` lines, wildcards, URLs) is
+  rejected and counted, with up to three samples in the refresh output
+- per-source guard: a source with no valid entry, or with more rejected
+  lines than `whitelist.max_reject_pct` (default 50) percent of its
+  entries, is REJECTED as a whole - left out of the merge, loudly. Other
+  sources and the shared list are unaffected; removing the file + refresh is
+  the rollback
+- surfaces: `lists-status [--json]` (name, kind, mtime, lines, accepted,
+  rejected, duplicates, state, reason, samples), `whitelist-status` (source
+  counts), `status --json` `whitelist.sources` - counters only, never the
+  domain arrays (a 100k array cost minutes of JSON per poll, spike #71 P7)
+- measured: a 10k-line source refreshes in ~3 s in the container; the
+  10k gate "file lines == merged == whitelist-status" holds
+
+### 3.4.2 Network whitelist (#136)
+
+`whitelist.networks` (strict IPv4 / CIDR, validated loudly) and
+`lists.d/*.nets` files (same per-source guard) render
+`/usr/share/wanguard-antidpi/whitelist.ips`. In one engine profile an
+ipset and a hostlist are AND (spike #71 P5), so the networks get their own
+copy of the strategy profiles bound to `--ipset=whitelist.ips`, emitted
+BEFORE the hostlist copy: first match gives the OR. The ipset copy also
+reaches flows without an SNI (plain-IP services), which a hostlist never
+matches. A networks-only whitelist renders the ipset copy alone; without
+networks the argv is byte-identical to the plain whitelist render.
+`--ipset=` words join `--hostlist=` in the restart-vs-SIGHUP decision: the
+binding appearing is a restart, a content change is a SIGHUP reload. The
+tunnel exclusion stays an argv CSV (`--ipset-exclude-ip=`, small set); the
+kernel caps one argv word at 128 KiB, about 9k entries (spike #71 P6).
 
 Triggers:
 
@@ -441,6 +497,8 @@ above):
 | `/etc/crontabs/root` | system | one tagged cron line; foreign lines preserved; dropped on service stop (3.3) |
 | `/usr/share/mihomo/config.yaml` | mihomo workdir | kept in sync as the SAFE_PATHS reload copy (3.1); restored in sync on remove |
 | `/usr/share/wanguard-antidpi/whitelist.hosts` | wanguard-antidpi | machine-managed engine hostlist (3.4): rendered from UCI, removed when whitelist mode is off |
+| `/usr/share/wanguard-antidpi/whitelist.ips` | wanguard-antidpi | machine-managed network list (3.4.2): rendered while whitelist mode has networks, removed otherwise |
+| `/etc/wanguard-antidpi/lists.d/` | wanguard-antidpi (dir) / user (files) | file domain and network sources (3.4.1/3.4.2); the add-on only reads the files |
 | `/usr/share/wanguard-antidpi/lists/<sid>.hosts` | wanguard-antidpi | per-policy hostlists (3.5): rendered for every referenced domainlist, same conventions as whitelist.hosts |
 | `/usr/share/luci/menu.d/wanguard-antidpi.json` | wanguard-antidpi | own menu nodes (7.1); the file NAME carries the merge-order contract; `luci-app-wanguard.json` (foreign) is never edited - coexistence is by glob-order merge |
 | `/usr/share/rpcd/acl.d/luci-app-wanguard-antidpi.json` | wanguard-antidpi | own ACL group `luci-app-wanguard-antidpi` (7.1) |

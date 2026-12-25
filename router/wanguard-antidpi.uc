@@ -39,7 +39,9 @@
 //                   root (busybox crond reloads changed files itself)
 //   cron-remove     drop the cron line (service stop)
 //   whitelist-refresh  render the merged domain set (whitelist.domains +
-//                      domainlist sections, #82) into the engine hostlist file
+//                      domainlist sections, #82, lists.d/*.list, #136) into
+//                   the engine hostlist file and whitelist.networks +
+//                   lists.d/*.nets into whitelist.ips (atomic swaps)
 //                   (issue #70); whitelist mode off -> removes the file
 //                   (blanket mode); DRYRUN-aware
 //   whitelist-reload   whitelist-refresh + SIGHUP to a running engine (nfqws2

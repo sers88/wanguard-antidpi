@@ -80,9 +80,10 @@ details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), section 5):
 - **owned by this add-on**: fwmark `0x10000000` (the mihomo `routing-mark`
   scope mark), fwmark `0x40000000` (nfqws2 strategy mark, `engine.fwmark`),
   NFQUEUE `300` (`engine.qnum`), the own nft table `inet wanguard_antidpi`,
-  and the machine-managed engine hostlist
-  `/usr/share/wanguard-antidpi/whitelist.hosts` (rendered from UCI, removed
-  when whitelist mode is off);
+  and the machine-managed engine lists
+  `/usr/share/wanguard-antidpi/whitelist.hosts` and `whitelist.ips`
+  (rendered from UCI and `/etc/wanguard-antidpi/lists.d`, removed when
+  whitelist mode is off);
   fwmark `0x20000000` stays reserved for blockcheck2 staging runs (its
   hardwired `DESYNC_MARK` must be patched away from `0x10000000` - see
   Tuning)
@@ -279,7 +280,7 @@ from a production router.
 | Path | What |
 |---|---|
 | `/usr/bin/nfqws2` | static desync engine from the pinned upstream zapret2 release (shipped unmodified) |
-| `/usr/bin/wanguard-antidpi` | control CLI (**ucode**, `router/wanguard-antidpi.uc`): version, engine command line, nft render/apply/flush, mihomo mark install/remove/status, tunnel resolver updater (`tunnel-update`/`tunnel-status`) and its cron schedule (`cron-install`/`cron-remove`), whitelist render/reload/status, `apply [--check]` (idempotent orchestration for the LuCI page), `status [--json]` (read-only state surface), `events [--filter=F] [--tail=N]` (read-only syslog tail for the Tests & Logs tab: filter = engine\|nfqws2\|antidpi\|mihomo, tail clamped to [1, 200] - filtering and the bound run on the router), `explain <host>` (desync coverage precheck) and the `probe` job family (`start`/`report`/`cancel` - the effectiveness probe, issue #129); all state-changing commands are DRYRUN-aware |
+| `/usr/bin/wanguard-antidpi` | control CLI (**ucode**, `router/wanguard-antidpi.uc`): version, engine command line, nft render/apply/flush, mihomo mark install/remove/status, tunnel resolver updater (`tunnel-update`/`tunnel-status`) and its cron schedule (`cron-install`/`cron-remove`), whitelist render/reload/status, `lists-status [--json]` (file sources under `/etc/wanguard-antidpi/lists.d`, issue #136), `apply [--check]` (idempotent orchestration for the LuCI page), `status [--json]` (read-only state surface), `events [--filter=F] [--tail=N]` (read-only syslog tail for the Tests & Logs tab: filter = engine\|nfqws2\|antidpi\|mihomo, tail clamped to [1, 200] - filtering and the bound run on the router), `explain <host>` (desync coverage precheck) and the `probe` job family (`start`/`report`/`cancel` - the effectiveness probe, issue #129); all state-changing commands are DRYRUN-aware |
 | `/usr/share/wanguard-antidpi/lua/zapret-lib.lua.gz` | upstream lua library (gzipped lua is supported natively by nfqws2) |
 | `/usr/share/wanguard-antidpi/lua/zapret-antidpi.lua.gz` | upstream desync strategy functions |
 | `/usr/share/wanguard-antidpi/wanguard-antidpi.nft` | scope table template (`@QNUM@`, `@FWMARK@`, `@PROXY_ELEMENTS@` rendered from the config by `nft-render`; includes the pre-CR conntrack notrack for engine packets, #68) |
@@ -447,9 +448,11 @@ wanguard-antidpi whitelist-reload
 ```
 
 `whitelist-reload` re-renders the hostlist file and signals the running
-engine (SIGHUP) to re-read its lists - the queue and live connections are
-untouched (verified against the pinned binary; there is no automatic mtime
-reload).
+engine (SIGHUP) to re-read its lists at once - the queue and live
+connections are untouched. (The engine also re-reads a list on its own when
+the file's mtime changes; the SIGHUP makes it immediate.) Files are swapped
+atomically (temp file + rename), so the engine never loads a half-written
+list.
 
 Semantics and guardrails:
 
@@ -458,6 +461,9 @@ Semantics and guardrails:
 - Strict DNS names only - no wildcards (suffix matching already covers
   subdomains), no commas/spaces. Garbage entries are rejected loudly at
   render time: both `whitelist-refresh` and `engine-cmdline` fail.
+- The add-on never writes an empty hostlist: for the engine an empty file
+  means "match everything" (blanket desync), so whitelist mode with nothing
+  to match is a render error, not a silent fail-open.
 - While enabled, the rendered hostlist is a **hard engine dependency**:
   nfqws2 refuses to start without the file, and `enabled=1` with an empty
   domain list is rejected at render time - a half-enabled config fails
@@ -472,8 +478,52 @@ Semantics and guardrails:
   sees the same packets, the engine passes non-whitelisted ones through
   unmodified.
 
-Status: `wanguard-antidpi whitelist-status` (enabled / domains / file /
-engine argv / engine pid).
+Status: `wanguard-antidpi whitelist-status` (enabled / domains / file
+sources / networks / file / engine argv / engine pid).
+
+### Bulk lists from files (issue #136)
+
+Large lists do not belong in UCI. Drop plain text files into
+`/etc/wanguard-antidpi/lists.d/`:
+
+```sh
+cat > /etc/wanguard-antidpi/lists.d/media.list <<'EOF'
+# one hostname per line; comments and blank lines are fine
+example.org
+cdn.example.net
+EOF
+wanguard-antidpi whitelist-reload
+wanguard-antidpi lists-status
+```
+
+- `*.list` files feed the same hostlist as `whitelist.domains`. Lines are
+  normalised (CRLF, case, a trailing dot); invalid lines (hosts-file
+  `0.0.0.0 name` entries, wildcards, URLs) are skipped and counted.
+- A file with no valid entry, or with more invalid lines than
+  `whitelist.max_reject_pct` (default `50`) percent, is left out entirely
+  and reported - one broken file never empties or poisons the list. Delete
+  the file and reload to roll it back.
+- `lists-status [--json]` shows per file: lines, accepted, rejected,
+  duplicates, state and a few rejected samples.
+
+### Network whitelist (issue #136)
+
+Some services have no hostname to match (plain IP connections without an
+SNI). List their addresses instead:
+
+```sh
+uci add_list wanguard-antidpi.whitelist.networks='203.0.113.0/24'
+uci commit wanguard-antidpi
+/etc/init.d/wanguard-antidpi restart     # first network: the argv changes
+```
+
+or as `/etc/wanguard-antidpi/lists.d/*.nets` files (one IPv4 address or
+CIDR per line, same guard as `*.list`). The engine gets an extra copy of
+the strategy profiles bound to these networks, checked before the domain
+copy: a flow is desynced when its host is listed OR its destination is in a
+listed network. Adding the first network (or removing the last) changes
+the engine command line and needs a restart; later edits only need
+`whitelist-reload`. IPv4 only.
 
 Rollback to blanket mode: `uci set wanguard-antidpi.whitelist.enabled='0';
 uci commit wanguard-antidpi; /etc/init.d/wanguard-antidpi restart` - the
