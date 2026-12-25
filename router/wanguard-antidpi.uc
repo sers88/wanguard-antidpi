@@ -46,6 +46,10 @@
 //                   re-reads its lists on HUP - no restart, no dropped
 //                   connections; verified against the pinned binary)
 //   whitelist-status   machine-readable whitelist state
+//   lists-status [--json]  per-file domain sources under lists.d (issue
+//                   #136): name / mtime / lines / accepted / rejected /
+//                   state + rejected-line samples; counters only, never
+//                   the domain arrays
 //   apply [--check]  idempotent orchestration behind the LuCI page (issue
 //                   #77): mark-ensure -> tunnel-update -> nft-apply ->
 //                   whitelist-refresh -> engine (restart-vs-SIGHUP per the
@@ -126,7 +130,7 @@
 
 'use strict';
 
-import { access, popen, readfile, rename, stat, writefile, unlink } from 'fs';
+import { access, lsdir, popen, readfile, rename, stat, writefile, unlink } from 'fs';
 import * as uci from 'uci';
 
 const BASE = '/usr/share/wanguard-antidpi';
@@ -380,11 +384,132 @@ function load_domainlists() {
 	return lists;
 }
 
+// ---------------------------------------------------------------------------
+// File domain sources (issue #136, spike #71 verdict A): bulk lists live in
+// /etc/wanguard-antidpi/lists.d/*.list next to the UCI core. One hostname
+// per line; '#' starts a comment, blank lines are skipped, CR/whitespace
+// are stripped, names are lowercased and a single trailing dot dropped.
+// Anything still not a strict DNS hostname (hosts-file '0.0.0.0 x' lines,
+// wildcards, URLs) is rejected and counted. A source is REJECTED as a whole
+// (left out of the merge, loudly) when it has no valid entry or when the
+// rejected share exceeds whitelist.max_reject_pct (default 50) - a broken
+// file can neither empty nor poison the shared hostlist, and one bad file
+// never blocks the others. The engine argv does not change: files feed the
+// same merged whitelist.hosts (golden-neutral, reload stays SIGHUP).
+// ---------------------------------------------------------------------------
+
+const LISTS_D = '/etc/wanguard-antidpi/lists.d';
+const LIST_SAMPLES = 3;
+let list_files_cache = null;
+
+function max_reject_pct() {
+	let v = uci.cursor().get(CONF, 'whitelist', 'max_reject_pct');
+	if (v == null || v == '')
+		return 50;
+	if (!match('' + v, /^[0-9]+$/) || int(v) > 100) {
+		warn('wanguard-antidpi: whitelist.max_reject_pct is not 0..100 ("' + v + '") - using 50\n');
+		return 50;
+	}
+	return int(v);
+}
+
+function parse_list_file(name, path, pct) {
+	let st = stat(path);
+	let r = {
+		name: name, path: path, mtime: (st != null) ? st.mtime : null,
+		lines: 0, accepted: 0, rejected: 0, duplicates: 0, samples: [],
+		state: 'ok', reason: null, domains: []
+	};
+	let text = readfile(path);
+	if (text == null) {
+		r.state = 'rejected';
+		r.reason = 'unreadable';
+		return r;
+	}
+	let seen = {};
+	let lines = split(text, '\n');
+	for (let i = 0; i < length(lines); i++) {
+		let l = lines[i];
+		let h = index(l, '#');
+		if (h >= 0)
+			l = substr(l, 0, h);
+		l = trim(l);
+		if (length(l) == 0)
+			continue;
+		r.lines++;
+		let d = lc(l);
+		if (length(d) > 1 && substr(d, -1) == '.')
+			d = substr(d, 0, length(d) - 1);
+		if (!valid_hostname(d)) {
+			r.rejected++;
+			if (length(r.samples) < LIST_SAMPLES)
+				push(r.samples, l);
+			continue;
+		}
+		if (seen[d]) {
+			r.duplicates++;
+			continue;
+		}
+		seen[d] = true;
+		r.accepted++;
+		push(r.domains, d);
+	}
+	if (r.accepted == 0) {
+		r.state = 'rejected';
+		r.reason = (r.lines == 0) ? 'no entries' : 'no valid entries';
+	} else if (r.rejected * 100 > pct * (r.accepted + r.rejected)) {
+		r.state = 'rejected';
+		r.reason = sprintf('%d%% of entries rejected (limit %d%%)',
+			int(r.rejected * 100 / (r.accepted + r.rejected)), pct);
+	}
+	return r;
+}
+
+function load_list_files() {
+	// cached per process: every render/status surface in one run sees the
+	// same snapshot of the directory
+	if (list_files_cache != null)
+		return list_files_cache;
+	let out = [];
+	let names = lsdir(LISTS_D);
+	if (type(names) == 'array') {
+		sort(names);
+		let pct = max_reject_pct();
+		for (let i = 0; i < length(names); i++) {
+			let n = names[i];
+			if (length(n) < 6 || substr(n, -5) != '.list')
+				continue;
+			push(out, parse_list_file(n, LISTS_D + '/' + n, pct));
+		}
+	}
+	list_files_cache = out;
+	return out;
+}
+
+function report_list_files(files) {
+	// fail-loudly surface of a refresh: counters per source, a warning with
+	// samples for every rejected source or rejected line
+	for (let i = 0; i < length(files); i++) {
+		let f = files[i];
+		let line = sprintf('lists.d/%s: %d accepted, %d rejected, %d duplicate(s)',
+			f.name, f.accepted, f.rejected, f.duplicates);
+		if (f.state != 'ok') {
+			warn('wanguard-antidpi: ' + line + ' - SOURCE REJECTED (' + f.reason + '), left out of the hostlist\n');
+		} else {
+			// print, not log(): log() is declared further down (ucode does not
+			// hoist function declarations) and syslog gets the summary line
+			print('wanguard-antidpi: ' + line + '\n');
+		}
+		if (length(f.samples) > 0)
+			warn('wanguard-antidpi: lists.d/' + f.name + ' rejected e.g.: ' + join(' | ', f.samples) + '\n');
+	}
+}
+
 function whitelist_sources() {
 	// the unmerged hostlist source set (diagnostic-safe: NO validation here,
 	// so status surfaces can display broken configs without dying)
 	let w = load_whitelist();
-	return { enabled: w.enabled, legacy: w.domains, lists: load_domainlists() };
+	return { enabled: w.enabled, legacy: w.domains, lists: load_domainlists(), files: load_list_files() };
 }
 
 function whitelist_merged(src) {
@@ -397,6 +522,11 @@ function whitelist_merged(src) {
 	let sets = [src.legacy];
 	for (let li = 0; li < length(src.lists); li++)
 		push(sets, src.lists[li].domains);
+	// file sources (#136): only accepted sources contribute
+	let files = (type(src.files) == 'array') ? src.files : [];
+	for (let fi = 0; fi < length(files); fi++)
+		if (files[fi].state == 'ok')
+			push(sets, files[fi].domains);
 	for (let si = 0; si < length(sets); si++) {
 		let list = sets[si];
 		for (let i = 0; i < length(list); i++) {
@@ -893,7 +1023,7 @@ function engine_argv() {
 		validate_whitelist_sources(src);
 		merged = whitelist_merged(src);
 		if (length(merged) == 0)
-			die('whitelist.enabled=1 but no domains are configured (whitelist.domains and every domainlist section are empty) - add domains or set whitelist.enabled to 0');
+			die('whitelist.enabled=1 but no domains are configured (whitelist.domains, every domainlist section and every accepted lists.d source are empty) - add domains or set whitelist.enabled to 0');
 	}
 	// gzipped lua is supported natively by nfqws2 (--lua-init=@<file>)
 	let a = [
@@ -1836,6 +1966,7 @@ function whitelist_file_refresh() {
 	// whitelist mode (#82): validate every source loudly, then render the
 	// merged set (legacy whitelist.domains UNION domainlist sections)
 	validate_whitelist_sources(src);
+	report_list_files(src.files);
 	let doms = whitelist_merged(src);
 	if (length(doms) == 0) {
 		// enabled with an empty source set: the rendered argv still carries
@@ -2007,6 +2138,10 @@ function cmd_whitelist_status() {
 	for (let li = 0; li < length(src.lists); li++)
 		list_total += length(src.lists[li].domains);
 	print('domainlists: ' + length(src.lists) + ' section(s), ' + list_total + ' entr(ies)\n');
+	let fa = 0, fr = 0;
+	for (let fi = 0; fi < length(src.files); fi++)
+		if (src.files[fi].state == 'ok') fa++; else fr++;
+	print('files: ' + length(src.files) + ' source(s) in ' + LISTS_D + ', ' + fa + ' accepted, ' + fr + ' rejected\n');
 	print('merged: ' + length(merged) + ' unique host(s)\n');
 	if (access(HOSTLIST, 'r')) {
 		let lines = split(readfile(HOSTLIST), '\n');
@@ -2328,14 +2463,56 @@ function status_tunnel_info() {
 	};
 }
 
+function list_files_summary(files) {
+	// counters only (#136): domain arrays of bulk sources never reach JSON
+	let out = [];
+	for (let i = 0; i < length(files); i++) {
+		let f = files[i];
+		push(out, {
+			name: f.name, mtime: f.mtime, lines: f.lines, accepted: f.accepted,
+			rejected: f.rejected, duplicates: f.duplicates, state: f.state,
+			reason: f.reason, samples: f.samples
+		});
+	}
+	return out;
+}
+
 function status_whitelist_info() {
 	let w = load_whitelist();
 	let st = stat(HOSTLIST);
 	return {
 		mode: (w.enabled == '1') ? 'whitelist' : 'blanket',
 		domains: w.domains,
-		file: { exists: (st != null), mtime: (st != null) ? st.mtime : null }
+		file: { exists: (st != null), mtime: (st != null) ? st.mtime : null },
+		sources: list_files_summary(load_list_files())
 	};
+}
+
+function cmd_lists_status() {
+	let files = load_list_files();
+	let as_json = false;
+	for (let i = 1; i < length(ARGV); i++)
+		if (ARGV[i] == '--json')
+			as_json = true;
+	if (as_json) {
+		printf('%J\n', { dir: LISTS_D, max_reject_pct: max_reject_pct(), sources: list_files_summary(files) });
+		return;
+	}
+	print('dir: ' + LISTS_D + '\n');
+	print('max_reject_pct: ' + max_reject_pct() + '\n');
+	if (length(files) == 0) {
+		print('sources: none\n');
+		return;
+	}
+	for (let i = 0; i < length(files); i++) {
+		let f = files[i];
+		print(sprintf('%s: %s lines=%d accepted=%d rejected=%d duplicates=%d mtime=%s%s\n',
+			f.name, f.state, f.lines, f.accepted, f.rejected, f.duplicates,
+			(f.mtime == null) ? '-' : '' + f.mtime,
+			(f.reason != null) ? ' reason="' + f.reason + '"' : ''));
+		if (length(f.samples) > 0)
+			print('  rejected e.g.: ' + join(' | ', f.samples) + '\n');
+	}
 }
 
 function status_mihomo_info() {
@@ -4391,6 +4568,10 @@ case 'whitelist-status':
 	cmd_whitelist_status();
 	break;
 
+case 'lists-status':
+	cmd_lists_status();
+	break;
+
 case 'apply':
 	cmd_apply();
 	break;
@@ -4426,6 +4607,6 @@ case 'status':
 	break;
 
 default:
-	warn('usage: wanguard-antidpi [version|engine-version|engine-cmdline|nft-render|nft-apply|nft-flush|mark-install|mark-ensure|mark-remove|mark-status|tunnel-update|tunnel-status|cron-install|cron-remove|whitelist-refresh|whitelist-reload|whitelist-status|apply [--check]|status [--json]|presets [--json]|events [--filter=F] [--tail=N]|explain <host> [--json]|probe start --domain D [--domain D...] [--attempts N] [--timeout S]|probe report [--json]|probe cancel]\n');
+	warn('usage: wanguard-antidpi [version|engine-version|engine-cmdline|nft-render|nft-apply|nft-flush|mark-install|mark-ensure|mark-remove|mark-status|tunnel-update|tunnel-status|cron-install|cron-remove|whitelist-refresh|whitelist-reload|whitelist-status|lists-status [--json]|apply [--check]|status [--json]|presets [--json]|events [--filter=F] [--tail=N]|explain <host> [--json]|probe start --domain D [--domain D...] [--attempts N] [--timeout S]|probe report [--json]|probe cancel]\n');
 	exit(2);
 }

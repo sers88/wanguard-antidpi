@@ -109,6 +109,14 @@ config whitelist 'whitelist'
 	#	option enabled '0'
 	#	list domains 'example.org'
 	#	list domains 'example.net'
+	#
+	# Bulk sources (issue #136): files /etc/wanguard-antidpi/lists.d/*.list,
+	# one hostname per line ('#' comments, CRLF, case and a trailing dot are
+	# normalised), merge into the same hostlist file. A file with no valid
+	# entry, or with more rejected lines than the limit below (percent of
+	# its entries), is left out loudly - it never empties or poisons the list.
+	# Inspect with: wanguard-antidpi lists-status [--json]
+	#	option max_reject_pct '50'
 
 # ---- named domain lists (issue #82) ----
 # Additional sources for the same hostlist file: every `config domainlist`
