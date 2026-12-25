@@ -153,8 +153,12 @@ masq1=$(num "$(masq_packets)")
 s1=$(num "$(source_tcp_packets)")
 s2=$(wait_gt source_tcp_packets "$s1") \
 	|| fail "in-scope forward traffic did NOT tick the source counter ($s1 -> $s2) while masq=$masq1: the source match must read the conntrack ORIGINAL tuple - a post-SNAT packet can never carry $CLIENT_IP in ip saddr (issue #107)"
-masq2=$(num "$(masq_packets)")
-[ "$masq2" -gt "$masq1" ] || fail "masquerade counter flat during the in-scope leg - arbitration lost (traffic did not cross the router)"
+# the masquerade counter only sees the FIRST packet of each new connection
+# (later packets are NATed by conntrack), and the client opens a new one
+# only every few seconds - wait for it like for the source counter instead
+# of sampling once (issue #145: a single sample lost the race 10/20)
+masq2=$(wait_gt masq_packets "$masq1") \
+	|| fail "masquerade counter flat during the in-scope leg - no new client connection crossed the router within the wait window ($masq1 -> $masq2)"
 m1=$(num "$(mihomo_tcp_packets)")
 [ "$m1" = "$m0" ] || fail "unmarked forward traffic leaked into the mihomo scope counter ($m0 -> $m1)"
 
