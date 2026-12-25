@@ -180,8 +180,8 @@ docker run --rm --cap-add NET_ADMIN \
 	"$IMAGE" \
 	sh /tests/test-probe.sh
 
-echo "=== [16/16] bulk-list groundwork (fresh container; issue #136)"
-docker run --rm \
+echo "=== [16/16] bulk lists + network whitelist (fresh container, NET_ADMIN; issue #136)"
+docker run --rm --cap-add NET_ADMIN \
 	-v "$(hostpath "$PWD/out"):/out:ro" \
 	-v "$(hostpath "$PWD/tests"):/tests:ro" \
 	"$IMAGE" \

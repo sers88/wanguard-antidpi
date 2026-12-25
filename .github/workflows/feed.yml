@@ -339,7 +339,7 @@ jobs:
             sh /tests/test-events.sh
 
   lists-test:
-    name: Matrix - bulk-list groundwork (OpenWrt container)
+    name: Matrix - bulk lists + network whitelist (OpenWrt container, NET_ADMIN)
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -352,7 +352,7 @@ jobs:
 
       - name: Lists matrix in OpenWrt container (issue 136)
         run: |
-          docker run --rm \
+          docker run --rm --cap-add NET_ADMIN \
             -v "$PWD/out:/out:ro" \
             -v "$PWD/tests:/tests:ro" \
             openwrt/rootfs:x86_64-25.12.6 \
