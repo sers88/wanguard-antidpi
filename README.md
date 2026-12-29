@@ -259,7 +259,10 @@ restores the words byte-exactly.
 The remaining tabs:
 
 - [Domain lists](docs/screenshots/domain-lists.png) - desync mode card,
-  per-list editors with inline validation, two-step deletes;
+  per-list editors with inline validation, two-step deletes, the network
+  whitelist (strict IPv4/CIDR) with the reject threshold, the read-only
+  file sources table (a rejected source shows its reason and samples) and
+  the reload-vs-restart badge of the staged edits;
 - [Tunnel protection](docs/screenshots/tunnel-protection.png) -
   protection status, the committed exclusion set (pins + resolver
   answers with expiry), the staged editor;
