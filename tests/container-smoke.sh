@@ -35,7 +35,8 @@ feed)
 	[ -f /scripts/fetch-upstream.sh ] || { echo "SMOKE-FAIL: /scripts not mounted"; exit 1; }
 	echo "== install (signed feed)"
 	cp /hostkeys/wanguard-antidpi.pem /etc/apk/keys/
-	echo "https://raw.githubusercontent.com/sers88/wanguard-antidpi/feed/packages/x86_64/packages.adb" \
+	# per-arch feed path (issue #143): the image's own primary arch
+	echo "https://raw.githubusercontent.com/sers88/wanguard-antidpi/feed/packages/$(head -n 1 /etc/apk/arch)/packages.adb" \
 		>> /etc/apk/repositories.d/customfeeds.list
 	apk update
 	# both packages, one tag (issue #78): the canary proves the luci package

@@ -1,0 +1,12 @@
+# nfqws2 binary pins (sha256sum -c format, paths relative to the unpacked
+# zapret2-v<ver>/ directory) - copied from the upstream release sha256sum.txt
+# by upstream-watch; one line per binaries/ directory referenced in apk/arch.map
+4b2e7811b1f69968792702dc69a9b899055d42ac3195738fe2476cade6811936  binaries/linux-x86_64/nfqws2
+adfab62bed1d16c8994968413efbfabef399eca09f6f542466d44857eb2f0484  binaries/linux-arm64/nfqws2
+49d66699d61683b96de13aa48c0bf78291c4cb9e7455d758c58cb82aa309774f  binaries/linux-arm/nfqws2
+69d15a4547f85b36557a552a1128bd89d16c20ba3f8701e21285359ae7906f26  binaries/linux-x86/nfqws2
+44ac1df6ff8fa60ad6690fd8516775ad3a284b3a4a502b240082044b6b9c6611  binaries/linux-mips/nfqws2
+af0c90134f18e904793f1f3ef4e897964b3d5a61dd142e4d0d71343030b40de3  binaries/linux-mipsel/nfqws2
+66a18dbd88e4ce4bc3d5166d47daf4bf1efaf701cb534400e5b12bc25a68a5ce  binaries/linux-mips64/nfqws2
+3d96237c4016488b1424e720757ac431883f2508d41b74c5baaa8673d742a6b1  binaries/linux-ppc/nfqws2
+99cfdb108a5ce730800f57af1d0c87d06a1113080453e040235229d2a9b141c2  binaries/linux-riscv64/nfqws2

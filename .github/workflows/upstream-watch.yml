@@ -76,17 +76,28 @@ jobs:
           curl -fsSL --retry 3 --retry-all-errors --connect-timeout 20 \
             -o out/sha256sum.txt \
             "https://github.com/$UPSTREAM_REPO/releases/download/v$ver/sha256sum.txt"
-          upstream_bin=$(grep 'binaries/linux-x86_64/nfqws2' out/sha256sum.txt | cut -d' ' -f1)
-          [ -n "$upstream_bin" ] || { echo "ERROR: no binaries/linux-x86_64/nfqws2 entry in upstream sha256sum.txt" >&2; exit 1; }
-          tar -xzf "out/$base-openwrt-embedded.tar.gz" -C out/upstream.unpack \
-            "$base/binaries/linux-x86_64/nfqws2" \
-            "$base/lua/zapret-lib.lua.gz" \
-            "$base/lua/zapret-antidpi.lua.gz"
-          bin=$(sha256sum "out/upstream.unpack/$base/binaries/linux-x86_64/nfqws2" | cut -d' ' -f1)
-          [ "$bin" = "$upstream_bin" ] || { echo "ERROR: extracted nfqws2 sha256 $bin does not match the upstream sha256sum.txt entry ($upstream_bin)" >&2; exit 1; }
+          # issue #143: one pin per binaries/ directory of apk/arch.map. Each
+          # entry must exist in the upstream sha256sum.txt AND match the
+          # binary extracted from the artifact; the new pin file is the
+          # filtered sha256sum.txt (same format, prefix stripped).
+          dirs=$(grep -v '^[[:space:]]*#' apk/arch.map | awk 'NF == 2 && !seen[$2]++ { print $2 }')
+          head -n 3 scripts/upstream-nfqws2.sha256 > out/upstream-nfqws2.sha256
+          : > "$RUNNER_TEMP/pin-table.md"
+          members="$base/lua/zapret-lib.lua.gz $base/lua/zapret-antidpi.lua.gz"
+          for d in $dirs; do members="$members $base/binaries/$d/nfqws2"; done
+          tar -xzf "out/$base-openwrt-embedded.tar.gz" -C out/upstream.unpack $members
+          for d in $dirs; do
+            up=$(awk -v p="$base/binaries/$d/nfqws2" '$2 == p || $2 == "*" p { print $1; exit }' out/sha256sum.txt)
+            [ -n "$up" ] || { echo "ERROR: no binaries/$d/nfqws2 entry in upstream sha256sum.txt (needed by apk/arch.map)" >&2; exit 1; }
+            got=$(sha256sum "out/upstream.unpack/$base/binaries/$d/nfqws2" | cut -d' ' -f1)
+            [ "$got" = "$up" ] || { echo "ERROR: extracted $d/nfqws2 sha256 $got does not match the upstream sha256sum.txt entry ($up)" >&2; exit 1; }
+            printf '%s  binaries/%s/nfqws2\n' "$got" "$d" >> out/upstream-nfqws2.sha256
+            printf '| nfqws2 sha256 (%s) | %s |\n' "$d" "$got" >> "$RUNNER_TEMP/pin-table.md"
+            echo "== $d/nfqws2 sha256 - $got (matches upstream sha256sum.txt)"
+          done
+          bin=$(awk '$2 == "binaries/linux-x86_64/nfqws2" { print $1 }' out/upstream-nfqws2.sha256)
           tb=$(sha256sum "out/$base-openwrt-embedded.tar.gz" | cut -d' ' -f1)
           echo "== tarball sha256 - $tb"
-          echo "== nfqws2 sha256 - $bin (matches upstream sha256sum.txt)"
           echo "tb=$tb" >> "$GITHUB_OUTPUT"
           echo "bin=$bin" >> "$GITHUB_OUTPUT"
 
@@ -100,8 +111,8 @@ jobs:
           set -eu
           sed -i "s|^ZAPRET2_VERSION_DEFAULT=.*|ZAPRET2_VERSION_DEFAULT=$NEW|" scripts/fetch-upstream.sh
           sed -i 's|^ZAPRET2_TARBALL_SHA256=.*|ZAPRET2_TARBALL_SHA256="${ZAPRET2_TARBALL_SHA256:-'"$TB"'}"|' scripts/fetch-upstream.sh
-          sed -i 's|^NFQWS2_SHA256=.*|NFQWS2_SHA256="${NFQWS2_SHA256:-'"$BIN"'}"|' scripts/fetch-upstream.sh
-          git --no-pager diff scripts/fetch-upstream.sh
+          cp out/upstream-nfqws2.sha256 scripts/upstream-nfqws2.sha256
+          git --no-pager diff scripts/fetch-upstream.sh scripts/upstream-nfqws2.sha256
 
       - name: Verify - fetch-upstream.sh on the fresh pins (full download path)
         if: steps.ver.outputs.bump_needed == 'true'
@@ -131,12 +142,12 @@ jobs:
           | zapret2 | v$OLD -> v$NEW |
           | release | $URL |
           | tarball sha256 | $TB |
-          | nfqws2 sha256 (linux-x86_64) | $BIN |
+          $(cat "$RUNNER_TEMP/pin-table.md")
 
-          Both pins were computed from the release openwrt-embedded artifact; the
-          binary hash matches the upstream sha256sum.txt entry (cross-checked in
+          All pins were computed from the release openwrt-embedded artifact; every
+          binary hash matches its upstream sha256sum.txt entry (cross-checked in
           the watch job), and scripts/fetch-upstream.sh re-fetched and verified
-          both pins on the full download path. The full CI matrix is dispatched
+          every pin on the full download path. The full CI matrix is dispatched
           on this branch.
 
           Checklist before tagging (releasing stays a human act):
@@ -163,7 +174,7 @@ jobs:
             git config user.name "wanguard-antidpi-upstream-bot"
             git config user.email "wanguard-antidpi-upstream-bot@users.noreply.github.com"
             git checkout -b "$branch"
-            git add scripts/fetch-upstream.sh
+            git add scripts/fetch-upstream.sh scripts/upstream-nfqws2.sha256
             git commit -q -m "impl(100): upstream watch - pin zapret2 v$NEW" \
               -m "tarball $TB / nfqws2 $BIN / $URL"
             git push -q "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY.git" "HEAD:refs/heads/$branch"

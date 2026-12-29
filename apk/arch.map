@@ -1,0 +1,36 @@
+# OpenWrt package arch -> upstream zapret2 binaries/ directory (issue #143).
+# One source of truth for the per-arch build, fetch-upstream.sh, the CI arch
+# guard and the feed layout (site/packages/<arch>/). apk-tools 3 treats arch
+# strictly: a package installs only when its tag equals a line of
+# /etc/apk/arch (or noarch), so every OpenWrt arch name needs its own package.
+# Not covered (no matching static upstream binary): arm_arm926ej-s,
+# arm_xscale, arm_fa526, armeb_xscale, mips64el_mips64r2, powerpc64_e5500,
+# loongarch64_generic.
+x86_64                     linux-x86_64
+aarch64_cortex-a53         linux-arm64
+aarch64_cortex-a72         linux-arm64
+aarch64_cortex-a76         linux-arm64
+aarch64_generic            linux-arm64
+arm_arm1176jzf-s_vfp       linux-arm
+arm_cortex-a5_vfpv4        linux-arm
+arm_cortex-a7              linux-arm
+arm_cortex-a7_neon-vfpv4   linux-arm
+arm_cortex-a7_vfpv4        linux-arm
+arm_cortex-a8_vfpv3        linux-arm
+arm_cortex-a9              linux-arm
+arm_cortex-a9_neon         linux-arm
+arm_cortex-a9_vfpv3-d16    linux-arm
+arm_cortex-a15_neon-vfpv4  linux-arm
+i386_pentium4              linux-x86
+i386_pentium-mmx           linux-x86
+mips_24kc                  linux-mips
+mips_mips32                linux-mips
+mipsel_24kc                linux-mipsel
+mipsel_24kc_24kf           linux-mipsel
+mipsel_74kc                linux-mipsel
+mipsel_mips32              linux-mipsel
+mips64_mips64r2            linux-mips64
+mips64_octeonplus          linux-mips64
+powerpc_464fp              linux-ppc
+powerpc_8548               linux-ppc
+riscv64_generic            linux-riscv64
