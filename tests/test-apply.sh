@@ -431,8 +431,16 @@ while [ "$i" -lt 10 ]; do
 	i=$((i + 1)); sleep 1
 done
 [ -n "$P3" ] && [ "$P3" != "$P2" ] || fail "a device_group edit must restart the engine ($P2 -> $P3)"
-grep -qa -- '--filter-mark=0x01000000/0x1F000000' "/proc/$P3/cmdline" \
-	|| fail "the running engine must carry --filter-mark=0x01000000/0x1F000000"
+if ! grep -qa -- '--filter-mark=0x01000000/0x1F000000' "/proc/$P3/cmdline"; then
+	# #146 diagnostics: every engine process and its argv, plus the render
+	echo "DIAG pidof nfqws2: $(pidof nfqws2)"
+	for p in $(pidof nfqws2); do
+		echo "DIAG $p: $(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -o -- '--filter-mark[^ ]*\|--qnum[^ ]*' | tr '\n' ' ')"
+	done
+	echo "DIAG engine-cmdline: $("$CLI" engine-cmdline 2>&1 | grep -c -- '--filter-mark') filter-mark word(s)"
+	echo "DIAG apply output: $OUT"
+	fail "the running engine must carry --filter-mark=0x01000000/0x1F000000"
+fi
 # unbinding the group is argv drift too (back to the plain block)
 uci set wanguard-antidpi.pol_g.device_group=''
 uci commit wanguard-antidpi
