@@ -25,10 +25,10 @@ cd "$(dirname "$0")/.."
 # Default pins; override via environment for local experiments only.
 # ZAPRET2_VERSION_DEFAULT is the machine-readable pin: the CI tag guard and
 # the container smoke read it to assert the shipped engine matches.
-ZAPRET2_VERSION_DEFAULT=1.0.8
+ZAPRET2_VERSION_DEFAULT=1.0.9
 ZAPRET2_VERSION="${ZAPRET2_VERSION:-$ZAPRET2_VERSION_DEFAULT}"
-ZAPRET2_TARBALL_SHA256="${ZAPRET2_TARBALL_SHA256:-b3bda750758816f3d31147cdda3226321e5caf8d8ec7e23ae06c5ea96db4e43b}"
-NFQWS2_SHA256="${NFQWS2_SHA256:-64e15c01f1c0d29f4f42f3a069dff635d08d53dde59cf64aaf551672e2749e32}"
+ZAPRET2_TARBALL_SHA256="${ZAPRET2_TARBALL_SHA256:-7a4e11eba9ba0927581db591b5055e56bbca8376f43e7bd2b6a9fa696b753be0}"
+NFQWS2_SHA256="${NFQWS2_SHA256:-4b2e7811b1f69968792702dc69a9b899055d42ac3195738fe2476cade6811936}"
 URL="https://github.com/bol-van/zapret2/releases/download/v$ZAPRET2_VERSION/zapret2-v$ZAPRET2_VERSION-openwrt-embedded.tar.gz"
 
 if [ -f out/upstream/nfqws2 ]; then
