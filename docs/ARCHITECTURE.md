@@ -14,7 +14,7 @@ revision on, the package must not carry a POSIX sh CLI.
 | `/etc/init.d/wanguard-antidpi` | sh (rc.common contract) | OpenWrt init scripts are sourced by `/etc/rc.common` - sh only; kept as a thin shim, all logic lives in the CLI |
 | nft table template | data (`router/wanguard-antidpi.nft`) | rendered by the CLI (`@QNUM@` substitution from UCI) |
 | host/CI scripts (`scripts/*.sh`, `apk/build.sh`) | sh | run on the CI runner / dev host, not on the router |
-| engine `nfqws2` | upstream binary | never modified; pinned by sha256 |
+| engine `nfqws2` | upstream binary | never modified; pinned by sha256, one static binary per CPU family (`apk/arch.map`, `scripts/upstream-nfqws2.sha256`) |
 
 This mirrors the wanguard core, which completed its full ucode migration
 (v1.1.0; evidence: `docs/spike-ucode/VERDICT.md` in the wanguard repo) and
@@ -55,7 +55,7 @@ options live in this section, issue #62):
 | LuCI page (#75-#88) | `luci-app-wanguard-antidpi`: one view (six sub-tabs) over the CLI surfaces and staged UCI; menu.d + rpcd ACL + /www resources (section 7) |
 | resolver updater (#62) | `tunnel-update`: nslookup per `tunnel_hosts` entry, maintains `tunnel.proxy_resolved` in UCI with per-IP expiry (state file), re-applies the table only when the set changed and the table lives |
 | procd init | ensure the mihomo mark (non-fatal) -> refresh the tunnel set (non-fatal) -> apply table -> ensure cron line -> engine instance (respawn 3600 5 0, stdout/stderr to syslog); stop = kill -> drop cron line -> flush table |
-| apk feed | signed index on the `feed` branch; package built by CI from the sha256-pinned upstream artifact |
+| apk feed | one signed index per arch on the `feed` branch (`packages/<arch>/packages.adb`: that arch's core + the shared `noarch` LuCI app); packages built by CI from the sha256-pinned upstream artifact |
 
 ## 3. Frozen contracts
 

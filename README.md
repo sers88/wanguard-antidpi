@@ -112,14 +112,41 @@ On the router (OpenWrt 24.10+/25.x, apk 3.0.x):
 curl -o /etc/apk/keys/wanguard-antidpi.pem \
   https://raw.githubusercontent.com/sers88/wanguard-antidpi/feed/keys/wanguard-antidpi.pem
 
-# 2. add the feed
-echo "https://raw.githubusercontent.com/sers88/wanguard-antidpi/feed/packages/x86_64/packages.adb" \
+# 2. add the feed for the router's own arch (the index name is explicit:
+#    a bare repository URL makes apk ask for <arch>/APKINDEX.tar.gz)
+echo "https://raw.githubusercontent.com/sers88/wanguard-antidpi/feed/packages/$(head -n 1 /etc/apk/arch)/packages.adb" \
   >> /etc/apk/repositories.d/customfeeds.list
 
 # 3. install
 apk update
 apk add wanguard-antidpi luci-app-wanguard-antidpi
 ```
+
+Existing x86_64 installs keep working unchanged: `packages/x86_64/` is the
+same URL it always was.
+
+### Supported architectures
+
+apk-tools 3 matches the package arch strictly (a package installs only when
+its tag equals a line of `/etc/apk/arch`, or is `noarch`), so the feed ships
+one core package per OpenWrt arch name. The core carries the static
+`nfqws2` that upstream builds for that CPU family - no compilation happens
+here; the mapping lives in [`apk/arch.map`](apk/arch.map). The LuCI app is
+`noarch` and the same file sits in every arch index.
+
+| Level | Arch names |
+|---|---|
+| Live-tested in CI (NFQUEUE, nft, mihomo, LuCI) | `x86_64` |
+| Installed + structural tests in CI under qemu (non-blocking job) | `aarch64_generic`, `arm_cortex-a15_neon-vfpv4` |
+| Published by the upstream binary contract, not executed in CI | `aarch64_cortex-a53`, `aarch64_cortex-a72`, `aarch64_cortex-a76`, `arm_arm1176jzf-s_vfp`, `arm_cortex-a5_vfpv4`, `arm_cortex-a7`, `arm_cortex-a7_neon-vfpv4`, `arm_cortex-a7_vfpv4`, `arm_cortex-a8_vfpv3`, `arm_cortex-a9`, `arm_cortex-a9_neon`, `arm_cortex-a9_vfpv3-d16`, `i386_pentium4`, `i386_pentium-mmx`, `mips_24kc`, `mips_mips32`, `mipsel_24kc`, `mipsel_24kc_24kf`, `mipsel_74kc`, `mipsel_mips32`, `mips64_mips64r2`, `mips64_octeonplus`, `powerpc_464fp`, `powerpc_8548`, `riscv64_generic` |
+| Not supported (no matching static upstream binary) | `arm_arm926ej-s`, `arm_xscale`, `arm_fa526`, `armeb_xscale`, `mips64el_mips64r2`, `powerpc64_e5500`, `loongarch64_generic` |
+
+Every published core passes a blocking CI guard: the arch tag equals the
+arch name, the sha256 of the packaged `nfqws2` equals its upstream pin, and
+the binary's ELF class/endianness/machine match the arch family. Emulation
+cannot run a live NFQUEUE (netfilter-netlink is not available under qemu
+user-mode), so on non-x86_64 targets "works" means "installs and passes the
+structural tests" until verified on real hardware - reports are welcome.
 
 ### Install combinations (issue #78)
 
@@ -302,9 +329,10 @@ from a production router.
 
 Upstream pinning (issue #57): the engine payload comes from the
 `bol-van/zapret2` `openwrt-embedded` release artifact, downloaded at build
-time by `scripts/fetch-upstream.sh` and verified against two pinned sha256
-values - the artifact itself and the canonical
-`binaries/linux-x86_64/nfqws2` hash from the upstream `sha256sum.txt`.
+time by `scripts/fetch-upstream.sh` and verified against pinned sha256
+values - the artifact itself and every `binaries/<dir>/nfqws2` named in
+`apk/arch.map`, listed in `scripts/upstream-nfqws2.sha256` (a filtered copy
+of the upstream `sha256sum.txt`).
 Nothing else from the artifact is packaged: the add-on owns the lifecycle
 (its own init/nft/config); upstream's installer, init scripts and firewall
 mechanics are not used. `ip2net`/`mdig` and `zapret-auto.lua.gz` are deferred
@@ -932,25 +960,27 @@ the live feed as the final canary; cannot precede publication by definition -
 the matrix already install-tested the same artifact before it was published).
 A separate scheduled workflow (`upstream-watch.yml`) checks the upstream pin
 daily and opens the pin-bump PR when a new stable `zapret2` release appears
-(both hashes computed from the release artifact and cross-checked against the
+(every hash computed from the release artifact and cross-checked against the
 upstream `sha256sum.txt`; the full matrix is dispatched on the bump branch).
 
 ### Updating the upstream engine
 
-The pin lives in `scripts/fetch-upstream.sh` as the single source of truth:
-`ZAPRET2_VERSION_DEFAULT` plus two sha256 constants (the release tarball
-and the canonical `binaries/linux-x86_64/nfqws2` hash from the upstream
-`sha256sum.txt`). Bumping the engine:
+The pin is `ZAPRET2_VERSION_DEFAULT` plus the release tarball sha256 in
+`scripts/fetch-upstream.sh`, and one `nfqws2` sha256 per upstream
+`binaries/` directory in `scripts/upstream-nfqws2.sha256` (the same format
+as the upstream `sha256sum.txt`, so `sha256sum -c` reads it directly).
+Bumping the engine:
 
 1. the automated way: `upstream-watch.yml` opens the bump PR within a day of
-   the upstream release (pin + both hashes updated, `fetch-upstream.sh`
+   the upstream release (pin + every hash updated, `fetch-upstream.sh`
    re-verified on the full download path, full matrix dispatched on the bump
    branch) - review the upstream changelog against the pinned strategy,
    merge, tag `vX.Y.Z-r1`;
 2. the manual way (the fallback, and exactly what the automation does):
-   update the pin (version + both hashes) in `scripts/fetch-upstream.sh`,
-   then `sh scripts/dev-test.sh` - the build fetches the new artifact,
-   verifies both hashes, and the whole matrix must stay green;
+   update the version + tarball hash in `scripts/fetch-upstream.sh` and the
+   binary hashes in `scripts/upstream-nfqws2.sha256`, then
+   `sh scripts/dev-test.sh` - the build fetches the new artifact, verifies
+   every hash, and the whole matrix must stay green;
 3. tag `vX.Y.Z` (package `X.Y.Z-r1`) and push - CI runs the same matrix and
    publishes the feed only on green; a tag that disagrees with the pin
    fails the CI version guard.

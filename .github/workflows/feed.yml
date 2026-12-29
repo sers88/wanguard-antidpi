@@ -89,10 +89,21 @@ jobs:
             ./apk.static adbdump "$p" | sed -n '/^info:/,/^paths:/p'
           done
 
+      # issue #143: the core package for every other arch of apk/arch.map
+      # (same files, the arch's own pinned static nfqws2, honest arch tag);
+      # x86_64 + the single noarch LuCI stay at the top of out/
+      - name: Build per-arch core packages (apk/arch.map)
+        run: sh scripts/build-multiarch.sh ./apk.static "${{ steps.ver.outputs.ver }}"
+
+      - name: Guard - arch tag, packaged engine pin and ELF family per arch (issue #143)
+        run: sh scripts/arch-guard.sh ./apk.static "${{ steps.ver.outputs.ver }}"
+
       - uses: actions/upload-artifact@v4
         with:
           name: packages
-          path: out/*.apk
+          path: |
+            out/*.apk
+            out/multiarch/**/*.apk
 
   # ---- test matrix (issue #63): the same tests/*.sh scripts the local dev
   # ---- stand runs; all four must be green before anything is published
@@ -415,11 +426,59 @@ jobs:
             node:24-alpine \
             node tests/luci/run-tests.js
 
+  # ---- issue #143: structural run of the per-arch packages under qemu.
+  # ---- NON-blocking (continue-on-error, the #28 precedent): emulation cuts
+  # ---- netfilter-netlink, so only the scripts without a live NFQUEUE /
+  # ---- mihomo dependency run here; x86_64 stays the live-tested arch.
+  arch-structural-test:
+    name: Arch (qemu, non-blocking) - ${{ matrix.arch }}
+    needs: build
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [aarch64_generic, arm_cortex-a15_neon-vfpv4]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages
+          path: out
+
+      - uses: docker/setup-qemu-action@v3
+
+      - name: Structural scripts on the emulated arch (fresh container each)
+        env:
+          VER: ${{ needs.build.outputs.ver }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          mkdir -p stage
+          cp "out/multiarch/$ARCH/wanguard-antidpi-$VER.apk" "out/luci-app-wanguard-antidpi-$VER.apk" stage/
+          rc=0
+          for t in container-smoke test-tunnel test-status test-profiles test-policies test-events test-luci; do
+            case "$t" in
+              container-smoke) set -- local "$VER" ;;
+              test-luci) set -- "$VER" ;;
+              *) set -- ;;
+            esac
+            echo "== $ARCH: $t"
+            docker run --rm --cap-add NET_ADMIN \
+              -v "$PWD/stage:/out:ro" \
+              -v "$PWD/tests:/tests:ro" \
+              -v "$PWD/scripts:/scripts:ro" \
+              "openwrt/rootfs:$ARCH-25.12.6" \
+              sh "/tests/$t.sh" "$@" || { echo "ARCH-TEST-FAIL: $ARCH $t" >&2; rc=1; }
+          done
+          exit "$rc"
+
   # ---- publication gate: reached only when the whole matrix is green.
   # ---- Tag pushes only - dispatch runs validate without publishing.
   publish:
     name: Sign index, publish feed branch (gated by the matrix)
-    needs: [build, smoke-test, mark-test, nft-test, forward-test, tunnel-test, status-test, apply-test, profiles-test, policies-test, events-test, lists-test, probe-test, luci-test, view-test]
+    needs: [build, smoke-test, mark-test, nft-test, forward-test, tunnel-test, status-test, apply-test, profiles-test, policies-test, events-test, lists-test, probe-test, luci-test, view-test, arch-structural-test]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:
@@ -448,11 +507,22 @@ jobs:
           openssl ec -in private-key.pem -pubout -out derived.pem
           diff -u keys/wanguard-antidpi.pem derived.pem
 
-      - name: Sign repository index
+      # one signed index per arch (issue #143): [the arch's core + the single
+      # noarch LuCI]; the LuCI file is copied next to each core so every
+      # index resolves its own relative paths. x86_64 = the historical index
+      # at the historical URL, built from out/*.apk exactly as before.
+      - name: Sign repository indexes
+        env:
+          VER: ${{ needs.build.outputs.ver }}
         run: |
+          set -eu
           ./apk.static mkndx --allow-untrusted --sign private-key.pem --output out/packages.adb out/*.apk
+          for d in out/multiarch/*/; do
+            cp "out/luci-app-wanguard-antidpi-$VER.apk" "$d"
+            ./apk.static mkndx --allow-untrusted --sign private-key.pem --output "${d}packages.adb" "$d"*.apk
+          done
           rm -f private-key.pem
-          ls -la out
+          ls -la out out/multiarch/*
 
       - name: Publish feed branch
         env:
@@ -461,6 +531,11 @@ jobs:
         run: |
           mkdir -p site/packages/x86_64 site/keys
           cp out/*.apk out/packages.adb site/packages/x86_64/
+          for d in out/multiarch/*/; do
+            a=$(basename "$d")
+            mkdir -p "site/packages/$a"
+            cp "$d"*.apk "${d}packages.adb" "site/packages/$a/"
+          done
           cp keys/wanguard-antidpi.pem site/keys/wanguard-antidpi.pem
           cd site
           git init -q -b feed

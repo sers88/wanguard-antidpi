@@ -2,12 +2,20 @@
 # apk/build.sh - build the wanguard-antidpi apk packages (file packaging,
 # no compilation).
 #
-# Usage: build.sh <repo-root> <apk.static> <version> <outdir>
+# Usage: build.sh <repo-root> <apk.static> <version> <outdir> [arch]
 #   repo-root   checkout of sers88/wanguard-antidpi (this repo, main branch)
 #   apk.static  pinned apk-tools 3.0.7 binary (has the mkpkg applet; the
 #               router's 3.0.5 build does not)
 #   version     package version, e.g. 0.1.0-r1 (release) or 0.0.0-rN (dev)
 #   outdir      where the *.apk files land
+#   arch        OpenWrt package arch of the core package (default x86_64);
+#               must be a key of apk/arch.map, which names the upstream
+#               binaries/ directory of its static nfqws2 (issue #143)
+#
+# WANGUARD_ANTIDPI_BUILD=all|core|luci (default all) picks the packages: the
+# LuCI app is arch-independent (arch:noarch) and is built ONCE per release -
+# a rebuild yields different bytes (mkpkg timestamps), so the per-arch feed
+# indexes must all reference the same noarch file.
 #
 # Packages (one tag = both packages at the same version, issue #78):
 #   wanguard-antidpi            core: static nfqws2 engine + ucode CLI +
@@ -27,6 +35,12 @@ ROOT="${1:?usage: build.sh <repo-root> <apk.static> <version> <outdir>}"
 APK="${2:?missing apk.static path}"
 VER="${3:?missing version}"
 OUT="${4:?missing outdir}"
+ARCH="${5:-x86_64}"
+MODE="${WANGUARD_ANTIDPI_BUILD:-all}"
+case "$MODE" in
+	all|core|luci) ;;
+	*) echo "build.sh: WANGUARD_ANTIDPI_BUILD must be all|core|luci, got '$MODE'" >&2; exit 1 ;;
+esac
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -37,9 +51,18 @@ mkdir -p "$OUT"
 # nfqws2 sha256 from the upstream sha256sum.txt). This script only packages;
 # it does not download.
 UP="$ROOT/out/upstream"
-for f in nfqws2 zapret-lib.lua.gz zapret-antidpi.lua.gz; do
-	[ -f "$UP/$f" ] || {
-		echo "build.sh: missing upstream payload $UP/$f - run scripts/fetch-upstream.sh first" >&2
+# the engine binary of the target arch (apk/arch.map); x86_64 keeps the
+# historical out/upstream/nfqws2 path, which fetch-upstream.sh copies from
+# bin/linux-x86_64 - byte-identical by construction
+bindir=$(awk -v a="$ARCH" '$1 !~ /^#/ && NF == 2 && $1 == a { print $2; exit }' "$ROOT/apk/arch.map")
+[ -n "$bindir" ] || {
+	echo "build.sh: arch '$ARCH' is not in apk/arch.map (no matching upstream binary)" >&2
+	exit 1
+}
+if [ "$ARCH" = "x86_64" ]; then ENGINE_BIN="$UP/nfqws2"; else ENGINE_BIN="$UP/bin/$bindir/nfqws2"; fi
+for f in "$ENGINE_BIN" "$UP/zapret-lib.lua.gz" "$UP/zapret-antidpi.lua.gz"; do
+	[ -f "$f" ] || {
+		echo "build.sh: missing upstream payload $f - run scripts/fetch-upstream.sh first" >&2
 		exit 1
 	}
 done
@@ -48,12 +71,12 @@ done
 # install(1), and this script is smoke-tested there.
 inst() { cp "$1" "$2"; chmod "$3" "$2"; }
 
-pkg() { # pkg <name> <description> <depends> <stage-dir>
-	name="$1"; desc="$2"; deps="$3"; stage="$4"
+pkg() { # pkg <name> <description> <depends> <stage-dir> <arch>
+	name="$1"; desc="$2"; deps="$3"; stage="$4"; parch="$5"
 	"$APK" mkpkg -F "$stage" \
 		-I "name:$name" \
 		-I "version:$VER" \
-		-I "arch:x86_64" \
+		-I "arch:$parch" \
 		-I "description:$desc" \
 		-I "license:MIT" \
 		-I "maintainer:sers88" \
@@ -72,7 +95,7 @@ mkdir -p "$W/usr/bin" "$W/usr/share/wanguard-antidpi/lua" "$W/etc/config" "$W/et
 mkdir -p "$W/etc/wanguard-antidpi/lists.d"
 chmod 755 "$W/etc/wanguard-antidpi" "$W/etc/wanguard-antidpi/lists.d"
 # engine payload (static nfqws2 + gzipped lua strategies, unmodified)
-inst "$UP/nfqws2" "$W/usr/bin/nfqws2" 755
+inst "$ENGINE_BIN" "$W/usr/bin/nfqws2" 755
 inst "$UP/zapret-lib.lua.gz" "$W/usr/share/wanguard-antidpi/lua/zapret-lib.lua.gz" 644
 inst "$UP/zapret-antidpi.lua.gz" "$W/usr/share/wanguard-antidpi/lua/zapret-antidpi.lua.gz" 644
 # control CLI - ucode, single file (ucode-first base, issue #67; the POSIX sh
@@ -98,9 +121,11 @@ printf '%s\n' "$VER" > "$W/usr/share/wanguard-antidpi/version"
 # curl = the REST reload client for the mihomo routing-mark integration (#60)
 DEPS="kmod-nft-queue kmod-nfnetlink-queue nftables ucode ucode-mod-fs ucode-mod-uci curl"
 
+if [ "$MODE" != "luci" ]; then
 pkg wanguard-antidpi \
 	"Anti-DPI add-on for OpenWrt: nfqws2 (zapret2) engine scoped to mihomo DIRECT egress" \
-	"$DEPS" "$W"
+	"$DEPS" "$W" "$ARCH"
+fi
 
 # ---- luci-app-wanguard-antidpi (issues #78/#80) ----
 # Menu + ACL + page scaffold. Two menu.d contract
@@ -127,17 +152,19 @@ inst "$ROOT/luci-app-wanguard-antidpi/htdocs/luci-static/resources/view/wanguard
 	"$L/www/luci-static/resources/view/wanguard/antidpi.js" 644
 inst "$ROOT/luci-app-wanguard-antidpi/htdocs/luci-static/resources/wanguard-antidpi/core.js" \
 	"$L/www/luci-static/resources/wanguard-antidpi/core.js" 644
+if [ "$MODE" != "core" ]; then
 pkg luci-app-wanguard-antidpi \
 	"LuCI app for wanguard-antidpi anti-DPI strategies (WAN Guard > Anti-DPI tab)" \
-	"wanguard-antidpi luci-base" "$L"
+	"wanguard-antidpi luci-base" "$L" noarch
+fi
 
 # tag-guard companion (issue #78): one tag = both packages at the same
 # version; CI and the dev stand fail loudly if either is missing.
-[ -f "$OUT/wanguard-antidpi-$VER.apk" ] || {
+if [ "$MODE" != "luci" ] && [ ! -f "$OUT/wanguard-antidpi-$VER.apk" ]; then
 	echo "build.sh: core package missing after build" >&2
 	exit 1
-}
-[ -f "$OUT/luci-app-wanguard-antidpi-$VER.apk" ] || {
+fi
+if [ "$MODE" != "core" ] && [ ! -f "$OUT/luci-app-wanguard-antidpi-$VER.apk" ]; then
 	echo "build.sh: luci package missing after build" >&2
 	exit 1
-}
+fi
