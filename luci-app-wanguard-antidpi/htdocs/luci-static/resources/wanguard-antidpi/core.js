@@ -75,6 +75,7 @@ var state = {
 		loaded: false,    /* the uci config has been read at least once */
 		dirty: false,     /* staged edits awaiting the apply pipeline */
 		origEnabled: null,  /* committed enabled at load time (mode-flip detect) */
+		base: null,       /* #144 reload-vs-restart baseline (domainsWlShape at load) */
 		deleteArm: null,  /* sid armed for the two-step list delete */
 		errors: {},       /* inline validation errors, per-list (and '__new') */
 		inputs: {},       /* per-list add-domain input text (survives re-renders) */
@@ -2202,10 +2203,29 @@ function runChecks() {
 
 /* ---------- overview: pending-change bar (#81) ---------- */
 
+/* #144: the engine action of the staged whitelist edits on the bar. The
+ * Domain lists editor knows its baseline (domainsEngineImpact); deltas
+ * staged on the router by another session have none - the CLI reads the
+ * committed config only, so the honest answer is "decided at apply". */
+function pendingEngineChip(p) {
+	if (state.domains.dirty && state.domains.loaded) {
+		var imp = domainsEngineImpact(domainsModel());
+		if (imp != null)
+			return domainsImpactChip(imp);
+	}
+	var secs = Array.isArray(p.sections) ? p.sections : [];
+	if (secs.some(function(s) { return s == 'whitelist' || /^list_/.test(s); }))
+		return chipEl({ cls: 'wg-ad-chip-muted', label: _('Reload or restart - decided at apply'),
+			title: _('List content changes reload via SIGHUP; a mode flip or the first/last domain or network restarts the engine') });
+	return null;
+}
+
 function buildPendingBar(p) {
 	var sections = (p.sections && p.sections.length) ? p.sections.join(', ') : null;
+	var ec = pendingEngineChip(p);
 	return E('div', { 'class': 'wg-ad-panel wg-ad-bar' }, [
 		E('strong', {}, [ _('Review configuration before applying') ]),
+		ec != null ? ec : E([]),
 		E('p', {}, [ (sections != null)
 			? _('%d staged change(s) in: %s').format(p.count, sections)
 			: _('%d staged change(s)').format(p.count) ]),
@@ -2584,6 +2604,7 @@ function domainsDeleteList(sid) {
 function domainsDiscardEdits() {
 	state.domains.dirty = false;
 	state.domains.origEnabled = null;
+	state.domains.base = null;
 	state.domains.deleteArm = null;
 	state.domains.errors = {};
 	state.domains.inputs = {};
@@ -2597,6 +2618,7 @@ function domainsDiscardEdits() {
 function domainsAfterConfigChange() {
 	state.domains.dirty = false;
 	state.domains.origEnabled = null;
+	state.domains.base = null;
 	state.domains.deleteArm = null;
 	state.domains.errors = {};
 	state.domains.inputs = {};
@@ -2674,6 +2696,282 @@ function domainsListPanel(model, l) {
 	return panel;
 }
 
+/* ---------- domain lists: file sources + network whitelist (#144) ---------- */
+
+/* strict IPv4 / CIDR - the exact mirror of the CLI's valid_addr_entry:
+ * four decimal octets <= 255 without leading zeros, optional /mask of
+ * digits only with value <= 32. Entries land in a generated nft file, so
+ * the UI never stages anything the render would reject. */
+function netIsValid(e) {
+	if (typeof e != 'string' || e.length == 0)
+		return false;
+	var host = e, sl = e.indexOf('/');
+	if (sl >= 0) {
+		var mask = e.slice(sl + 1);
+		if (!/^[0-9]+$/.test(mask) || Number(mask) > 32)
+			return false;
+		host = e.slice(0, sl);
+	}
+	var parts = host.split('.');
+	if (parts.length != 4)
+		return false;
+	return parts.every(function(p) {
+		return /^(0|[1-9][0-9]{0,2})$/.test(p) && Number(p) <= 255;
+	});
+}
+
+/* the file sources under lists.d from the polled status document (the
+ * same counters `lists-status --json` prints). kind follows the CLI
+ * contract by suffix: *.list = domains, *.nets = networks. null = the
+ * installed CLI predates #136 (no sources key). */
+function domainsFileSources() {
+	var w = (state.status != null) ? state.status.whitelist : null;
+	if (w == null || !Array.isArray(w.sources))
+		return null;
+	return w.sources.map(function(f) {
+		var name = String(f.name || '');
+		return {
+			name: name,
+			kind: /\.nets$/.test(name) ? 'networks' : 'domains',
+			lines: f.lines, accepted: f.accepted, rejected: f.rejected,
+			duplicates: f.duplicates, state: f.state, reason: f.reason,
+			samples: Array.isArray(f.samples) ? f.samples : [],
+			mtime: f.mtime
+		};
+	});
+}
+
+function domainsNetworks() {
+	var v = uci.get('wanguard-antidpi', 'whitelist', 'networks');
+	return (Array.isArray(v) ? v : []).slice();
+}
+
+/* the engine-relevant shape of the whitelist config (CLI engine_argv):
+ * whitelist mode binds --hostlist when the merged domain set is non-empty
+ * and --ipset when the merged network set is non-empty; accepted file
+ * sources count into both sets */
+function domainsWlShape(m) {
+	var files = domainsFileSources() || [];
+	var fileHas = function(kind) {
+		return files.some(function(f) { return f.kind == kind && f.state == 'ok' && f.accepted > 0; });
+	};
+	var nets = domainsNetworks();
+	return {
+		enabled: m.enabled,
+		hasDom: m.mergedCount > 0 || fileHas('domains'),
+		hasNets: nets.length > 0 || fileHas('networks'),
+		sig: JSON.stringify([ m.legacy.domains, m.lists.map(function(l) { return [ l.sid, l.domains ]; }),
+			nets, uci.get('wanguard-antidpi', 'whitelist', 'max_reject_pct') || '' ])
+	};
+}
+
+/* reload vs restart - the client-side mirror of apply_engine_decision for
+ * whitelist edits. The CLI reads COMMITTED config only, so `apply --check`
+ * cannot see staged edits; the decision is computed against the baseline
+ * captured when the tab loaded the config:
+ *   - mode flip -> restart (the list bindings are exec-time argv)
+ *   - first domain / first network appears or the last one goes -> restart
+ *   - list content changed in whitelist mode -> reload (SIGHUP)
+ *   - content changed in blanket mode -> nothing (the lists are not read)
+ * null = no baseline yet (the tab was not opened) or no edits. */
+function domainsEngineImpact(m) {
+	var b = state.domains.base;
+	if (b == null)
+		return null;
+	var c = domainsWlShape(m);
+	if (c.enabled != b.enabled)
+		return { action: 'restart', reason: _('Whitelist mode flipped - the restart rebinds the list bindings') };
+	if (c.enabled && c.hasNets != b.hasNets)
+		return { action: 'restart', reason: _('The first network appears or the last one goes - the restart rebinds --ipset') };
+	if (c.enabled && c.hasDom != b.hasDom)
+		return { action: 'restart', reason: _('The first domain appears or the last one goes - the restart rebinds --hostlist') };
+	if (c.sig != b.sig)
+		return c.enabled
+			? { action: 'reload', reason: _('SIGHUP re-reads the hostlist files without dropping the queue or connections') }
+			: { action: 'none', reason: _('Blanket mode does not read the lists - the engine keeps running untouched') };
+	return null;
+}
+
+function domainsImpactChip(imp) {
+	if (imp.action == 'restart')
+		return chipEl({ cls: 'wg-ad-chip-warn', label: _('Requires engine restart'), title: imp.reason });
+	if (imp.action == 'reload')
+		return chipEl({ cls: 'wg-ad-chip-ok', label: _('Applies via reload - live connections stay up'), title: imp.reason });
+	return chipEl({ cls: 'wg-ad-chip-muted', label: _('No engine action'), title: imp.reason });
+}
+
+function domainsAddNetwork() {
+	var e = (state.domains.inputs['__net'] || '').trim();
+	var err = null;
+	if (e.length == 0)
+		err = _('Enter an IPv4 address or CIDR.');
+	else if (!netIsValid(e))
+		err = _('Not a strict IPv4 address or CIDR (a.b.c.d or a.b.c.d/nn, no leading zeros, mask <= 32).');
+	else if (domainsNetworks().indexOf(e) >= 0)
+		err = _('"%s" is already in the network whitelist.').format(e);
+	if (err != null) {
+		state.domains.errors['__net'] = err;
+		renderDomains();
+		return;
+	}
+	delete state.domains.errors['__net'];
+	domainsEnsureSection();
+	var next = domainsNetworks();
+	next.push(e);
+	uci.set('wanguard-antidpi', 'whitelist', 'networks', next);
+	state.domains.inputs['__net'] = '';
+	domainsMarkDirty();
+	renderDomains();
+}
+
+function domainsRemoveNetwork(idx) {
+	var next = domainsNetworks();
+	if (idx < 0 || idx >= next.length)
+		return;
+	next.splice(idx, 1);
+	domainsEnsureSection();
+	uci.set('wanguard-antidpi', 'whitelist', 'networks', next.length ? next : null);
+	delete state.domains.errors['__net'];
+	domainsMarkDirty();
+	renderDomains();
+}
+
+/* whitelist.max_reject_pct: 0..100 digits (the CLI falls back to 50 with a
+ * warning on anything else - the UI refuses it instead); empty = default */
+function domainsSetRejectPct() {
+	var raw = state.domains.inputs['__pct'];
+	if (raw == null) /* untouched input = the current value, not a clear */
+		raw = uci.get('wanguard-antidpi', 'whitelist', 'max_reject_pct') || '';
+	var v = String(raw).trim();
+	if (v.length && (!/^[0-9]+$/.test(v) || Number(v) > 100)) {
+		state.domains.errors['__pct'] = _('The threshold must be a whole number 0..100 (empty = default 50).');
+		renderDomains();
+		return;
+	}
+	delete state.domains.errors['__pct'];
+	domainsEnsureSection();
+	uci.set('wanguard-antidpi', 'whitelist', 'max_reject_pct', v.length ? String(Number(v)) : null);
+	state.domains.inputs['__pct'] = null;
+	domainsMarkDirty();
+	renderDomains();
+}
+
+function domainsMtime(t) {
+	if (t == null)
+		return '—';
+	var d = new Date(Number(t) * 1000);
+	var p = function(n) { return (n < 10 ? '0' : '') + n; };
+	return '%d-%s-%s %s:%s'.format(d.getFullYear(), p(d.getMonth() + 1), p(d.getDate()),
+		p(d.getHours()), p(d.getMinutes()));
+}
+
+/* read-only by design (VERDICT-71): bulk lists are files, not UCI - the
+ * panel shows what the CLI accepted, with the rejection reason inline */
+function domainsFilesPanel() {
+	var panel = E('div', { 'class': 'wg-ad-panel' }, [
+		E('h3', {}, [ _('File sources') ])
+	]);
+	var files = domainsFileSources();
+	if (files == null) {
+		panel.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+			_('The installed wanguard-antidpi does not report file sources - update the package.') ]));
+		return panel;
+	}
+	if (files.length == 0) {
+		panel.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+			_('No file sources. Drop *.list (domains) or *.nets (networks) files into lists.d and apply.') ]));
+		return panel;
+	}
+	var table = E('table', { 'class': 'wg-ad-table' }, [
+		E('tr', {}, [ _('Source'), _('Type'), _('Lines'), _('Accepted'), _('Rejected'),
+			_('Duplicates'), _('State'), _('Modified') ].map(function(h) { return E('th', {}, [ h ]); }))
+	]);
+	files.forEach(function(f) {
+		var bad = (f.state != 'ok');
+		table.appendChild(E('tr', { 'class': bad ? 'wg-ad-src-rejected' : 'wg-ad-src-ok' }, [
+			E('td', {}, [ f.name ]),
+			E('td', {}, [ (f.kind == 'networks') ? _('networks') : _('domains') ]),
+			E('td', {}, [ '%d'.format(f.lines || 0) ]),
+			E('td', {}, [ '%d'.format(f.accepted || 0) ]),
+			E('td', {}, [ '%d'.format(f.rejected || 0) ]),
+			E('td', {}, [ '%d'.format(f.duplicates || 0) ]),
+			E('td', {}, [ chipEl(bad
+				? { cls: 'wg-ad-chip-warn', label: _('rejected') }
+				: { cls: 'wg-ad-chip-ok', label: _('ok') }) ]),
+			E('td', {}, [ domainsMtime(f.mtime) ])
+		]));
+		if (bad)
+			table.appendChild(E('tr', { 'class': 'wg-ad-src-reason' }, [
+				E('td', { 'colspan': '8' }, [ E('div', { 'class': 'wg-ad-error' }, [
+					_('Not used: %s').format(f.reason || _('rejected')),
+					f.samples.length ? E('div', {}, [ _('Rejected e.g.: %s').format(f.samples.join(' | ')) ]) : E([])
+				]) ])
+			]));
+	});
+	panel.appendChild(table);
+	panel.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+		_('Read-only: edit the files on the router. A source over the reject threshold is skipped as a whole.') ]));
+	return panel;
+}
+
+function domainsNetworksPanel() {
+	var panel = E('div', { 'class': 'wg-ad-panel' }, [
+		E('h3', {}, [ _('Network whitelist') ])
+	]);
+	var nets = domainsNetworks();
+	panel.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+		_('Destinations matched by address (also SNI-less flows). Used in whitelist mode, together with accepted *.nets files.') ]));
+	if (nets.length == 0)
+		panel.appendChild(E('p', { 'class': 'wg-ad-hint' }, [ _('No networks.') ]));
+	nets.forEach(function(n, idx) {
+		panel.appendChild(E('div', { 'class': 'wg-ad-domrow wg-ad-netrow' }, [
+			E('span', {}, [ n ]),
+			E('button', {
+				'class': 'wg-ad-domremove',
+				'title': _('Remove network'),
+				'click': ui.createHandlerFn(null, function() { domainsRemoveNetwork(idx); })
+			}, [ '✕' ])
+		]));
+	});
+	if (state.domains.errors['__net'] != null)
+		panel.appendChild(E('div', { 'class': 'wg-ad-error' }, [ state.domains.errors['__net'] ]));
+	var netInput = E('input', {
+		'type': 'text',
+		'placeholder': _('203.0.113.0/24'),
+		'input': function(ev) { state.domains.inputs['__net'] = ev.target.value; }
+	});
+	netInput.value = state.domains.inputs['__net'] || '';
+	panel.appendChild(E('div', { 'class': 'wg-ad-addrow' }, [
+		netInput,
+		E('button', {
+			'class': 'btn cbi-button',
+			'click': ui.createHandlerFn(null, domainsAddNetwork)
+		}, [ _('Add network') ])
+	]));
+
+	/* the reject threshold of the file sources */
+	var cur = uci.get('wanguard-antidpi', 'whitelist', 'max_reject_pct');
+	panel.appendChild(kvRow(_('Reject threshold'), [
+		(cur != null && cur !== '') ? '%s%%'.format(cur) : _('50% (default)')
+	]));
+	if (state.domains.errors['__pct'] != null)
+		panel.appendChild(E('div', { 'class': 'wg-ad-error' }, [ state.domains.errors['__pct'] ]));
+	var pctInput = E('input', {
+		'type': 'text',
+		'placeholder': _('0..100, empty = 50'),
+		'input': function(ev) { state.domains.inputs['__pct'] = ev.target.value; }
+	});
+	pctInput.value = (state.domains.inputs['__pct'] != null) ? state.domains.inputs['__pct'] : (cur || '');
+	panel.appendChild(E('div', { 'class': 'wg-ad-addrow' }, [
+		pctInput,
+		E('button', {
+			'class': 'btn cbi-button',
+			'click': ui.createHandlerFn(null, domainsSetRejectPct)
+		}, [ _('Set threshold') ])
+	]));
+	return panel;
+}
+
 function buildDomainsView() {
 	var m = domainsModel();
 	var frag = E([]);
@@ -2735,17 +3033,22 @@ function buildDomainsView() {
 	]));
 	frag.appendChild(newCard);
 
-	/* apply block: the shared pipeline + the honest application badges */
+	/* #144: the network whitelist + threshold, then the read-only files */
+	frag.appendChild(domainsNetworksPanel());
+	frag.appendChild(domainsFilesPanel());
+
+	/* apply block: the shared pipeline + the honest engine-action badge */
 	var applyCard = E('div', { 'class': 'wg-ad-panel' }, [
 		E('h3', {}, [ _('Apply') ])
 	]);
 	if (state.domains.dirty) {
-		if (m.enabledStaged)
-			applyCard.appendChild(chipEl({ cls: 'wg-ad-chip-warn', label: _('Requires engine restart') }));
+		var imp = domainsEngineImpact(m);
+		if (imp != null) {
+			applyCard.appendChild(domainsImpactChip(imp));
+			applyCard.appendChild(E('p', { 'class': 'wg-ad-hint' }, [ imp.reason ]));
+		}
 		else
-			applyCard.appendChild(chipEl({ cls: 'wg-ad-chip-ok',
-				label: _('Applies via reload - live connections stay up'),
-				title: _('SIGHUP re-reads the hostlist files without dropping the queue or connections') }));
+			applyCard.appendChild(E('p', { 'class': 'wg-ad-hint' }, [ _('The edits cancel out - nothing changes for the engine.') ]));
 	}
 	else {
 		applyCard.appendChild(E('p', { 'class': 'wg-ad-hint' }, [ _('No unsaved edits.') ]));
@@ -2782,6 +3085,9 @@ function renderDomains() {
 			return;
 		if (state.domains.origEnabled == null)
 			state.domains.origEnabled = (uci.get('wanguard-antidpi', 'whitelist', 'enabled') == '1');
+		/* #144: the reload-vs-restart baseline = the config as first loaded */
+		if (state.domains.base == null)
+			state.domains.base = domainsWlShape(domainsModel());
 		state.domains.loaded = true;
 		state.bodyNode.innerHTML = '';
 		state.bodyNode.appendChild(buildDomainsView());
