@@ -1027,8 +1027,9 @@ suite('#82 domains: validation, staging lifecycle, mode flip, guards', async () 
 	click(findButton(ad.state.bodyNode, 'Add domain'));
 	await tick();
 	ok('valid add staged: row appears', domRows() === rowsBefore + 1, domRows());
-	ok('dirty: unsaved hint gone, reload badge shown', !texts().includes('No unsaved edits.') &&
-		texts().includes('Applies via reload - live connections stay up'));
+	/* #144: blanket mode does not read the lists - the CLI decision is noop */
+	ok('dirty: unsaved hint gone, blanket = no engine action', !texts().includes('No unsaved edits.') &&
+		texts().includes('No engine action'));
 	ok('client staged only (server staged empty)', Object.keys(SERVER.staged).length === 0);
 	ok('input cleared after add', (findInput(ad.state.bodyNode) || {}).value === '');
 
@@ -1079,7 +1080,7 @@ suite('#82 domains: validation, staging lifecycle, mode flip, guards', async () 
 
 	/* -- create list: named section staged with the slug id -- */
 	const inputs = findAll(ad.state.bodyNode, (n) => n.tag === 'input');
-	ok('two inputs on the tab (legacy add + new-list name)', inputs.length === 2, inputs.length);
+	ok('four inputs on the tab (legacy add + new-list name + network + threshold)', inputs.length === 4, inputs.length);
 	type(inputs[1], 'Video domains');
 	click(findButton(ad.state.bodyNode, 'Create list'));
 	await tick();
@@ -1182,6 +1183,167 @@ suite('#82 domains: validation, staging lifecycle, mode flip, guards', async () 
 	await ad.refresh(); ad.update();
 	ok('poll tick leaves the domains DOM untouched', ad.state.bodyNode.firstChild === beforeTick);
 	ok('staged edits survive the tick', texts().includes('wip.example') && ad.state.domains.dirty === true);
+});
+
+/* ==================== #144: Domain lists - file sources, networks, engine badge ==================== */
+
+suite('#144 domains: file sources panel, network whitelist, reject threshold, reload-vs-restart badge', async () => {
+	let SOURCES = [
+		{ name: 'bulk.list', mtime: 1766700000, lines: 120, accepted: 100, rejected: 5, duplicates: 15,
+			state: 'ok', reason: null, samples: [] },
+		{ name: 'cdn.nets', mtime: 1766700100, lines: 10, accepted: 2, rejected: 8, duplicates: 0,
+			state: 'rejected', reason: 'rejected share 80% > max_reject_pct 50', samples: [ '10.0.0.01', 'bad/33', 'x' ] }
+	];
+	let PEND = { count: 0, sections: [] };
+	const status = () => JSON.stringify({
+		service: { enabled: true, pid: '9', uptime_s: 9 },
+		engine: { pid: '9', version: 'nfqws2 v1.0.6', profiles: 1, hostlists: [], running_argv: null },
+		nft: { table_present: true, counters: { tcp: { packets: 1, bytes: 1 }, udp: { packets: 1, bytes: 1 } } },
+		tunnel: { hosts: [], entries: [], update_interval_h: 6, expire_hours: 24, cron: { ok: true, lines: 1 } },
+		whitelist: Object.assign({ mode: 'whitelist', domains: [ 'alpha.example' ], file: { exists: true, mtime: 1 } },
+			SOURCES === undefined ? {} : { sources: SOURCES }),
+		mihomo: { state: 'installed', mark: '0x10000000', install_on_start: true, backup: true, running: true, api: null, config: '/x', config_missing: false },
+		pending: PEND,
+		events: [], degraded: {}
+	});
+	const boot = async (srv) => {
+		SERVER = srv;
+		UCI = makeUci(SERVER);
+		RPC.routes['file.exec'] = (cmd, args) => {
+			if (args[0] === 'status') return Promise.resolve({ code: 0, stdout: status(), stderr: '' });
+			if (args[0] === 'engine-cmdline') return Promise.resolve({ code: 0, stdout: '/usr/bin/nfqws2\n', stderr: '' });
+			if (args[0] === 'apply') return Promise.resolve({ code: 0, stdout: APPLY_OK_STEPS, stderr: '' });
+			return Promise.resolve({ code: 2, stdout: '', stderr: 'unexpected: ' + args.join(' ') });
+		};
+		ad = loadCore();
+		v = loadView(ad);
+		await v.load();
+		v.render();
+		await ad.refresh(); ad.update();
+		ad.switchTab('domains');
+		await tick(); await tick();
+	};
+	const wlOn = () => { const s = freshServer(); s.committed['wanguard-antidpi'].whitelist.enabled = '1'; return s; };
+	const netRows = () => findAll(ad.state.bodyNode, (n) => n.attrs && /wg-ad-netrow/.test(n.attrs.class || '')).length;
+	const addNet = async (txt) => { type(inputByPh('203.0.113.0/24'), txt); click(btn('Add network')); await tick(); };
+	const applyAll = async () => { click(btn('Apply changes')); await tick(); await tick(); await tick(); };
+
+	/* -- file sources panel: ok + rejected rows, reason and samples -- */
+	await boot(wlOn());
+	ok('file sources panel rendered', texts().includes('File sources'));
+	ok('ok source row: name + counters', texts().includes('bulk.list') && texts().includes('100') && texts().includes('15'));
+	ok('kind by suffix: domains / networks', texts().includes('domains') && texts().includes('networks'));
+	ok('rejected source: state chip', findAll(ad.state.bodyNode, (n) => n.attrs && n.attrs.class === 'wg-ad-src-rejected').length === 1);
+	ok('rejected source: reason inline', texts().includes('Not used: rejected share 80% > max_reject_pct 50'));
+	ok('rejected source: samples inline', texts().includes('Rejected e.g.: 10.0.0.01 | bad/33 | x'));
+	ok('file panel is read-only (no editor/textarea, no inputs inside it)', textareas().length === 0 &&
+		findAll(findAll(ad.state.bodyNode, (n) => n.attrs && n.attrs.class === 'wg-ad-panel' &&
+			flat(n).startsWith('File sources'))[0], (n) => n.tag === 'input').length === 0);
+	ok('threshold default shown', texts().includes('50% (default)'));
+
+	/* -- strict IPv4/CIDR validation (the CLI valid_addr_entry mirror) -- */
+	for (const bad of [ '10.0.0.01', '1.2.3.4/33', '1.2.3', '256.1.1.1', '1.2.3.4/', '1.2.3.4/a', ' ', 'host.example', '1.2.3.4.5' ]) {
+		await addNet(bad);
+		ok('network rejected: "' + bad + '"', netRows() === 0 && ad.state.domains.dirty === false &&
+			findByClass(ad.state.bodyNode, 'wg-ad-error') != null);
+	}
+	ok('nothing staged by invalid networks', uciGet('whitelist', 'networks') == null);
+
+	/* -- first network = restart (the --ipset binding appears) -- */
+	await addNet('203.0.113.0/24');
+	ok('valid network staged', netRows() === 1 && JSON.stringify(uciGet('whitelist', 'networks')) === '["203.0.113.0/24"]');
+	ok('first network: restart badge', texts().includes('Requires engine restart') && texts().includes('rebinds --ipset'));
+	await addNet('203.0.113.0/24');
+	ok('duplicate network rejected', texts().includes('is already in the network whitelist') && netRows() === 1);
+	await applyAll();
+	ok('network committed', JSON.stringify(SERVER.committed['wanguard-antidpi'].whitelist.networks) === '["203.0.113.0/24"]');
+	ok('editor reset after apply', texts().includes('No unsaved edits.'));
+
+	/* -- second network / removal keeping one = reload -- */
+	await addNet('198.51.100.7');
+	ok('second network: reload badge', texts().includes('Applies via reload - live connections stay up') &&
+		!texts().includes('Requires engine restart'));
+	click(findAll(ad.state.bodyNode, (n) => n.attrs && n.attrs.title === 'Remove network')[0]);
+	await tick();
+	ok('remove one of two: still reload', netRows() === 1 && texts().includes('Applies via reload'));
+	await applyAll();
+
+	/* -- last network goes = restart -- */
+	click(findAll(ad.state.bodyNode, (n) => n.attrs && n.attrs.title === 'Remove network')[0]);
+	await tick();
+	ok('last network removed: restart badge', netRows() === 0 && texts().includes('Requires engine restart'));
+	click(btn('Discard edits'));
+	await tick(); await tick();
+	ok('discard keeps the committed network', netRows() === 1);
+
+	/* -- domain content edit in whitelist mode = reload -- */
+	type(findInput(ad.state.bodyNode), 'gamma.example');
+	click(btn('Add domain'));
+	await tick();
+	ok('domain add in whitelist mode: reload badge', texts().includes('Applies via reload'));
+	click(btn('Discard edits'));
+	await tick(); await tick();
+
+	/* -- mode flip = restart (wins over content) -- */
+	click(findAll(ad.state.bodyNode, (n) => n.tag === 'button' && flat(n) === 'Blanket')[0]);
+	await tick();
+	ok('mode flip: restart badge', texts().includes('Requires engine restart') && texts().includes('Whitelist mode flipped'));
+	click(btn('Discard edits'));
+	await tick(); await tick();
+
+	/* -- reject threshold: 0..100 digits, staged + committed -- */
+	for (const bad of [ '101', 'abc', '-1', '5.5' ]) {
+		type(inputByPh('0..100, empty = 50'), bad);
+		click(btn('Set threshold'));
+		await tick();
+		ok('threshold rejected: "' + bad + '"', texts().includes('whole number 0..100') && uciGet('whitelist', 'max_reject_pct') == null);
+	}
+	type(inputByPh('0..100, empty = 50'), '30');
+	click(btn('Set threshold'));
+	await tick();
+	ok('threshold staged', uciGet('whitelist', 'max_reject_pct') === '30' && texts().includes('30%'));
+	ok('threshold in whitelist mode: reload badge', texts().includes('Applies via reload'));
+	await applyAll();
+	ok('threshold committed', SERVER.committed['wanguard-antidpi'].whitelist.max_reject_pct === '30');
+	click(btn('Set threshold')); /* untouched input = keeps the value */
+	await tick();
+	ok('untouched Set keeps the value', uciGet('whitelist', 'max_reject_pct') === '30');
+
+	/* -- blanket mode: network edit = no engine action -- */
+	await boot(freshServer());
+	await addNet('192.0.2.1');
+	ok('blanket mode network add: no engine action', texts().includes('No engine action') &&
+		!texts().includes('Requires engine restart'));
+
+	/* -- accepted *.nets file already binds --ipset: first UCI network = reload -- */
+	SOURCES = [ { name: 'ok.nets', mtime: 1, lines: 2, accepted: 2, rejected: 0, duplicates: 0, state: 'ok', reason: null, samples: [] } ];
+	await boot(wlOn());
+	await addNet('192.0.2.0/24');
+	ok('ipset already bound by a file: reload, not restart', texts().includes('Applies via reload') &&
+		!texts().includes('Requires engine restart'));
+
+	/* -- empty / old CLI file sources -- */
+	SOURCES = [];
+	await boot(wlOn());
+	ok('no file sources: hint', texts().includes('No file sources.'));
+	SOURCES = undefined;
+	await boot(wlOn());
+	ok('old CLI without sources: update hint', texts().includes('does not report file sources'));
+
+	/* -- pending bar: router-staged whitelist deltas = decided at apply -- */
+	SOURCES = [];
+	PEND = { count: 1, sections: [ 'whitelist' ] };
+	await boot(wlOn());
+	ad.switchTab('overview');
+	await ad.refresh(); ad.update();
+	await tick();
+	ok('pending bar: whitelist deltas chip', texts().includes('Reload or restart - decided at apply'));
+	PEND = { count: 1, sections: [ 'engine' ] };
+	await ad.refresh(); ad.update();
+	ad.switchTab('domains'); ad.switchTab('overview');
+	await tick();
+	ok('pending bar: no whitelist chip for other sections', !texts().includes('decided at apply'));
+	PEND = { count: 0, sections: [] };
 });
 
 /* ==================== #103: Sources tab (forward-source scope) ==================== */
