@@ -53,6 +53,61 @@ faithful to the real page:
 4. **Docs**: the tab row + behavior in the README, the contract in
    `docs/ARCHITECTURE.md` section 7.
 
+## Cross-package contracts (issue #98)
+
+Four packages ship from two repositories with two version lines:
+`wanguard` + `luci-app-wanguard` (one `vX.Y.Z` tag in
+[sers88/wanguard](https://github.com/sers88/wanguard)) and
+`wanguard-antidpi` + `luci-app-wanguard-antidpi` (one `vX.Y.Z-rN` tag
+here). apk does not enforce compatibility between them, on purpose:
+versioned `depends` would pin `/etc/apk/world` (apk then silently skips
+upgrades) and would block upgrading one package alone, while the runtime
+coupling between the add-on and wanguard is zero. Compatibility is held by
+the contracts below and checked in CI.
+
+### What counts as breaking for the other side
+
+A change to any of these in either repository is breaking and needs a
+coordinated release:
+
+1. **menu.d merge contract**: menu file names (the sort order
+   `luci-app-wanguard.json` < `wanguard-antidpi.json` decides the merge),
+   the shared parent node `admin/network/wanguard` (key-level merge, its
+   own ACL group), and the `order` of the Anti-DPI node (35, equal in the
+   placeholder stub and the real node).
+2. **View paths**: `wanguard/antidpi-placeholder` belongs to
+   luci-app-wanguard, `wanguard/antidpi` to this add-on. Two packages
+   never claim one file.
+3. **ACL groups** referenced across the merge (renaming or splitting a
+   group can hide a tab for an existing session).
+
+Not breaking: everything inside one package's own views, CLI and UCI.
+
+### How drift is caught
+
+- `tests/fixtures/luci-app-wanguard.menu.json` is a byte snapshot of the
+  wanguard menu file; `tests/fixtures/luci-app-wanguard.menu.json.pin`
+  names the wanguard tag it was copied from.
+- `scripts/check-menu-fixture.sh` compares the snapshot with the file at a
+  wanguard tag. feed.yml runs it against the pin as a release gate
+  (`menu-fixture-test`, required by `publish`); the daily upstream watch
+  runs it against the latest wanguard tag (`menu-watch`), so a wanguard
+  release that changes the menu turns the scheduled run red.
+- On drift: re-copy the file byte-exact, bump the pin, run the LuCI matrix,
+  release.
+
+### Marking a breaking change
+
+A commit that touches an item from the list above carries
+`(breaks: <other repo>)` at the end of its subject and links the planning
+issue that syncs the other side. The release that ships it notes the
+minimum version of the other pair in its tag message.
+
+### Tested with
+
+Every router acceptance records the exact four-package combination. The
+current baseline is listed in the README ("Tested with").
+
 ## Commit convention
 
 Commit messages follow the convention shared across the wanguard projects:

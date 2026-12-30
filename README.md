@@ -171,6 +171,20 @@ repository URL with package names, which corrupts the fetch). `apk
 upgrade` never downgrades, so a stale index cannot roll a newer install
 back.
 
+### Tested with
+
+The packages do not declare versioned dependencies on each other (see
+CONTRIBUTING.md, "Cross-package contracts"). Last combination accepted on a
+live router:
+
+| wanguard-antidpi | luci-app-wanguard-antidpi | wanguard | luci-app-wanguard |
+|---|---|---|---|
+| 1.0.9-r2 | 1.0.9-r2 | 1.9.8-r1 | 1.9.8-r1 |
+
+The menu contract is byte-identical in wanguard 1.9.4 through 1.9.8. With
+wanguard 1.9.3 and older the Anti-DPI tab renders before Overview (the
+placeholder had order 10; 1.9.4 moved it to 35).
+
 ## LuCI web interface (issues #75-#88)
 
 The feed ships `luci-app-wanguard-antidpi`, a single page under
