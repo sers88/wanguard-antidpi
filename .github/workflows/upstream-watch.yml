@@ -194,3 +194,16 @@ jobs:
           done
           [ "$dispatched" -eq 1 ] || { echo "ERROR - failed to dispatch feed.yml on $branch (dispatch it manually)" >&2; exit 1; }
           echo "== PR opened, matrix dispatched on $branch"
+
+  # issue #98: the wanguard side can change the menu.d merge contract without
+  # touching this repo. Compare the fixture with the menu file at the LATEST
+  # wanguard tag daily; drift = a red scheduled run until the fixture and its
+  # pin are synced (the release gate in feed.yml checks only the pin).
+  menu-watch:
+    name: Check wanguard menu fixture against the latest wanguard tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fixture equals the menu file at the latest wanguard tag
+        run: sh scripts/check-menu-fixture.sh latest

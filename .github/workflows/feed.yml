@@ -411,6 +411,18 @@ jobs:
             openwrt/rootfs:x86_64-25.12.6 \
             sh /tests/test-luci.sh "$VER"
 
+  # ---- issue #98: the LuCI matrix runs against a byte snapshot of the
+  # ---- wanguard menu.d file; this gate proves the snapshot equals the file
+  # ---- at the pinned wanguard tag (the daily upstream watch checks latest).
+  menu-fixture-test:
+    name: Cross-repo - luci menu fixture vs pinned wanguard tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fixture equals the menu file at the pinned wanguard tag
+        run: sh scripts/check-menu-fixture.sh
+
   view-test:
     name: Matrix - luci views (node container)
     needs: build
@@ -478,7 +490,7 @@ jobs:
   # ---- Tag pushes only - dispatch runs validate without publishing.
   publish:
     name: Sign index, publish feed branch (gated by the matrix)
-    needs: [build, smoke-test, mark-test, nft-test, forward-test, tunnel-test, status-test, apply-test, profiles-test, policies-test, events-test, lists-test, probe-test, luci-test, view-test, arch-structural-test]
+    needs: [build, smoke-test, mark-test, nft-test, forward-test, tunnel-test, status-test, apply-test, profiles-test, policies-test, events-test, lists-test, probe-test, luci-test, menu-fixture-test, view-test, arch-structural-test]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:
