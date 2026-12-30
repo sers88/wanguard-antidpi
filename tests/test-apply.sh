@@ -421,17 +421,25 @@ assert_out 'engine: restarted' "$OUT"
 # pattern): right after the kill -9 restart the newest pid may still be
 # starting or already gone, and a one-shot cmdline read flakes in CI
 # (busybox sleep here takes whole seconds only: "invalid number '0.1'")
+# nfqws2 parses --filter-mark=mark/mask IN PLACE (`*smask++=0` in nfqws.c):
+# once the option is read, /proc/<pid>/cmdline shows the mask as a separate
+# word ("--filter-mark=0x01000000" NUL "0x1F000000"). A literal '/' grep only
+# matched when it won the race against the engine's getopt pass (#146).
+has_gmark() {
+	tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null |
+		grep -qE -- '--filter-mark=0x01000000[/ ]0x1F000000( |$)'
+}
 P3=''; i=0
 while [ "$i" -lt 10 ]; do
 	P3=$(epid)
 	if [ -n "$P3" ] && [ "$P3" != "$P2" ] &&
-		grep -qa -- '--filter-mark=0x01000000/0x1F000000' "/proc/$P3/cmdline" 2>/dev/null; then
+		has_gmark "$P3"; then
 		break
 	fi
 	i=$((i + 1)); sleep 1
 done
 [ -n "$P3" ] && [ "$P3" != "$P2" ] || fail "a device_group edit must restart the engine ($P2 -> $P3)"
-if ! grep -qa -- '--filter-mark=0x01000000/0x1F000000' "/proc/$P3/cmdline"; then
+if ! has_gmark "$P3"; then
 	# #146 diagnostics: every engine process and its argv, plus the render
 	echo "DIAG pidof nfqws2: $(pidof nfqws2)"
 	for p in $(pidof nfqws2); do
