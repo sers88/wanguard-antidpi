@@ -3383,6 +3383,46 @@ function sourcesPanel(model, l) {
 	return panel;
 }
 
+function sourcesToggleLocal() {
+	if (uci.get('wanguard-antidpi', 'engine') == null)
+		return;
+	var cur = uci.get('wanguard-antidpi', 'engine', 'local_output');
+	uci.set('wanguard-antidpi', 'engine', 'local_output', (cur == '1') ? '0' : '1');
+	sourcesMarkDirty();
+	renderSources();
+}
+
+/* the router-local toggle card (#105): off by default (an absent option
+ * reads as off - the load_config render contract) */
+function sourcesLocalCard() {
+	var card = E('div', { 'class': 'wg-ad-panel' }, [
+		E('h3', {}, [ _('Router\'s own traffic') ])
+	]);
+	if (uci.get('wanguard-antidpi', 'engine') == null) {
+		card.appendChild(E('div', { 'class': 'alert-message warning' }, [
+			E('p', {}, [ _('The engine section is missing from the configuration - the toggle needs it.') ])
+		]));
+		return card;
+	}
+	var on = (uci.get('wanguard-antidpi', 'engine', 'local_output') == '1');
+	if (on)
+		card.appendChild(chipEl({ cls: 'wg-ad-chip-warn',
+			label: _('Router-local traffic is desynchronized'),
+			title: _('The router\'s own HTTPS/QUIC on port 443 (apk, curl, wget) joins the queue') }));
+	else
+		card.appendChild(chipEl({ cls: 'wg-ad-chip-muted',
+			label: _('Router-local traffic is not processed') }));
+	card.appendChild(E('div', { 'class': 'wg-ad-actions' }, [
+		E('button', {
+			'class': 'btn cbi-button',
+			'click': ui.createHandlerFn(null, sourcesToggleLocal)
+		}, [ on ? _('Stop processing router traffic') : _('Process router traffic') ])
+	]));
+	card.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+		_('Covers connections the router opens itself on port 443: the first 20 TCP and 5 QUIC packets of each flow, with the same exclusions as the main chain. mihomo egress keeps its own chain, so nothing is processed twice. DNS, DNS-over-TLS and the WAN health checks are not touched. Enable only when a router-side download (package feed, list update) is blocked by DPI; keep it off otherwise.') ]));
+	return card;
+}
+
 function buildSourcesView() {
 	var m = sourcesModel();
 	var frag = E([]);
@@ -3401,6 +3441,12 @@ function buildSourcesView() {
 	badgeCard.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
 		_('0.0.0.0/0 is rejected by design: a blanket source would desync every LAN service including the packet-modification-incompatible ones (banking apps, some games). Use DHCP reservations for stable addresses.') ]));
 	frag.appendChild(badgeCard);
+
+	/* router-local traffic (#105): engine.local_output adds the local_out
+	 * chain at hook output - the router's OWN 443 traffic (apk, curl, wget)
+	 * joins the queue; mihomo-marked egress stays in its own chain. Like a
+	 * scope edit it is a table re-render, the engine is not restarted. */
+	frag.appendChild(sourcesLocalCard());
 
 	/* the sections */
 	m.lists.forEach(function(l) {

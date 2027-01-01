@@ -1529,6 +1529,74 @@ suite('#103 sources: scope chip, honest notice, validation, staging lifecycle, t
 	ok('uci load failure renders the warn card', texts().includes('The configuration could not be read'));
 });
 
+suite('#105 sources: router-local toggle (engine.local_output), off by default, table-only', async () => {
+	SERVER = freshServer();
+	UCI = makeUci(SERVER);
+	RPC.routes['file.exec'] = (cmd, args) => {
+		if (args[0] === 'status') return Promise.resolve({ code: 0, stdout: STATUS({}), stderr: '' });
+		if (args[0] === 'engine-cmdline')
+			return Promise.resolve({ code: 0, stdout: '/usr/bin/nfqws2\n--filter-tcp=443\n', stderr: '' });
+		if (args[0] === 'apply') return Promise.resolve({ code: 0, stdout: APPLY_OK_STEPS, stderr: '' });
+		return Promise.resolve({ code: 2, stdout: '', stderr: 'unexpected: ' + args.join(' ') });
+	};
+	ad = loadCore();
+	v = loadView(ad);
+	await v.load();
+	v.render();
+	await ad.refresh(); ad.update();
+	ad.switchTab('sources');
+	await tick(); await tick();
+
+	/* A. absent option = off (the load_config contract) */
+	ok('card renders', texts().includes('Router\'s own traffic'), texts());
+	ok('off chip by default', texts().includes('Router-local traffic is not processed'));
+	ok('explanation: 443 only, mihomo not twice, DNS untouched',
+		texts().includes('Covers connections the router opens itself on port 443') &&
+		texts().includes('so nothing is processed twice') &&
+		texts().includes('DNS, DNS-over-TLS and the WAN health checks are not touched'));
+	ok('enable button', btn('Process router traffic') != null);
+	ok('clean: apply disabled', btn('Apply changes').attrs.disabled === '');
+
+	/* B. flip stages client-side, table-only badge, no restart */
+	click(btn('Process router traffic'));
+	await tick();
+	ok('staged 1', uciGet('engine', 'local_output') === '1', uciGet('engine', 'local_output'));
+	ok('server store untouched', Object.keys(SERVER.staged).length === 0);
+	ok('on chip', texts().includes('Router-local traffic is desynchronized'));
+	ok('dirty: apply enabled', btn('Apply changes').attrs.disabled == null);
+	ok('table-only badge in the apply block',
+		texts().includes('Applies as a table re-render - the engine is NOT restarted, live connections stay up'));
+
+	/* C. shared apply commits */
+	UI._notes.length = 0;
+	click(btn('Apply changes'));
+	await tick(); await tick(); await tick();
+	ok('apply committed', SERVER.applies === 1, SERVER.applies);
+	ok('committed local_output = 1', SERVER.committed['wanguard-antidpi'].engine.local_output === '1');
+	ok('editor clean after apply', texts().includes('No unsaved edits.'));
+	ok('button flips to stop', btn('Stop processing router traffic') != null);
+
+	/* D. reversible: off + discard restores the committed truth */
+	click(btn('Stop processing router traffic'));
+	await tick();
+	ok('staged 0', uciGet('engine', 'local_output') === '0');
+	click(btn('Discard edits'));
+	await tick(); await tick();
+	ok('discard restores committed ON', texts().includes('Router-local traffic is desynchronized'));
+
+	/* E. missing engine section degrades honestly */
+	SERVER = freshServer();
+	delete SERVER.committed['wanguard-antidpi'].engine;
+	UCI = makeUci(SERVER);
+	ad = loadCore();
+	v = loadView(ad);
+	await v.load();
+	v.render();
+	ad.switchTab('sources');
+	await tick(); await tick();
+	ok('no engine section: warn, no toggle', btn('Process router traffic') == null &&
+		texts().includes('The engine section is missing from the configuration - the toggle needs it.'));
+});
 suite('#103 sources: budget guard on the 16th rendered group', async () => {
 	SERVER = freshServer();
 	UCI = makeUci(SERVER);
