@@ -213,7 +213,7 @@ jobs:
           # forwarded through the router (the router polls the masquerade
           # counter, so the cold client `apk add curl` is covered)
           docker exec -d antidpi-fw-client sh -c \
-            'apk add curl >/dev/null 2>&1; while true; do curl -s -m 20 -o /dev/null https://www.cloudflare.com/cdn-cgi/trace; sleep 3; done'
+            'for i in 1 2 3 4 5; do apk add curl >/dev/null 2>&1 && break; sleep 5; done; while true; do curl -s -m 20 -o /dev/null https://www.cloudflare.com/cdn-cgi/trace; sleep 3; done'
           docker exec antidpi-fw-router sh /tests/test-forward.sh eth0 eth1 192.168.77.3 192.168.77.0/24
 
       - name: Dump stand state on failure

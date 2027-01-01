@@ -1,4 +1,5 @@
 #!/bin/sh
+. "$(dirname "$0")/lib-apk.sh"
 # tests/test-nft.sh - the FINAL wanguard_antidpi table, live (issue #61).
 # Runs INSIDE an OpenWrt container with --cap-add NET_ADMIN (network for the
 # pinned mihomo fetch):

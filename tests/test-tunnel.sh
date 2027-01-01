@@ -1,4 +1,5 @@
 #!/bin/sh
+. "$(dirname "$0")/lib-apk.sh"
 # tests/test-tunnel.sh - the tunnel exclusion resolver updater, live
 # (issue #62). Runs INSIDE an OpenWrt container with --cap-add NET_ADMIN:
 #

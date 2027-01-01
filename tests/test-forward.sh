@@ -1,4 +1,5 @@
 #!/bin/sh
+. "$(dirname "$0")/lib-apk.sh"
 # tests/test-forward.sh - the forward-source scope behind SNAT (issue #107).
 # tests/test-nft.sh [7] exercises the source match on LOCAL output, which is
 # never SNAT'ed - exactly why the docker probes shipped with issue #102 could

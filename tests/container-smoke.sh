@@ -1,4 +1,5 @@
 #!/bin/sh
+. "$(dirname "$0")/lib-apk.sh"
 # tests/container-smoke.sh - install + smoke test of the package inside an
 # OpenWrt container. ONE script, TWO modes, so the local dev stand and CI
 # (feed.yml smoke-test / feed-test jobs) run byte-identical checks and their

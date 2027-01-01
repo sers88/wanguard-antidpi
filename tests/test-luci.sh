@@ -1,4 +1,5 @@
 #!/bin/sh
+. "$(dirname "$0")/lib-apk.sh"
 # tests/test-luci.sh - luci-app-wanguard-antidpi menu + ACL matrix (issue #78).
 #
 # ONE script for the local dev stand (scripts/dev-test.sh step 9) and CI

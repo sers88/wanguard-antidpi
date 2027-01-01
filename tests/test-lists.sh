@@ -1,4 +1,5 @@
 #!/bin/sh
+. "$(dirname "$0")/lib-apk.sh"
 # tests/test-lists.sh - bulk whitelist groundwork (issue #136, phase 1).
 # Runs INSIDE an OpenWrt container; the live part [13] needs NET_ADMIN and an
 # NFQUEUE-capable kernel (skipped loudly otherwise):
