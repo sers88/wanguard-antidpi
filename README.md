@@ -743,6 +743,9 @@ Safety properties:
 
 - **Fail-open.** The rules use `queue ... bypass`: with the engine down the
   packets leave unprocessed.
+- **LuCI toggle.** Anti-DPI -> Sources -> "Router's own traffic" flips
+  the same option through the shared apply pipeline (table re-render, no
+  engine restart).
 - **Reversible by one flag.** `local_output '0'` + `wanguard-antidpi
   apply` removes the chain (a table re-apply, no engine restart).
 - **Observability.** `nft list chain inet wanguard_antidpi local_out`
