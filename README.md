@@ -707,6 +707,51 @@ Rules of the road:
   that group's forward traffic (a group edit restarts the engine). Groups
   WITHOUT a bound policy get the global strategy (the catch-all).
 
+## Router-local traffic (issue #105)
+
+By default nothing the router itself originates (apk, curl, wget, NTP,
+the wanguard probes) is desynchronized: the scope is mihomo's egress plus
+the opt-in LAN sources above. `engine.local_output '1'` adds a separate
+`chain local_out` (hook output, priority 101) that queues the router's own
+traffic with the same limits as the mihomo scope:
+
+    config engine 'engine'
+        option local_output '1'
+
+What exactly enters the queue with the flag on:
+
+- **TCP 443, first 20 packets and UDP 443 (QUIC), first 5 packets** of
+  every connection the router opens - same `connbytes` window as the
+  mihomo scope; the rest of a connection is never touched.
+- **Not** mihomo's egress (it carries `0x10000000` and stays on the
+  `egress` chain - no packet is queued twice), **not** the engine's own
+  packets (fwmark), **not** local/LAN destinations and **not** the
+  `tunnel.proxy_servers` endpoints.
+- **Not** other ports: plain HTTP (80), DNS (53) and DoT (853) are
+  outside the rules, so the wanguard HTTP probe anchors and a DoT
+  resolver (stubby) are unaffected.
+
+What the engine then does with them depends on the strategy, exactly as
+for the mihomo scope: packets reach the same profiles and policies
+(router-local packets carry no group mark, so `policy.device_group`
+policies never match them - the global/catch-all strategy applies). With a
+whitelist strategy only the listed hosts are desynchronized; with a blanket
+strategy EVERY HTTPS/QUIC connection of the router is - including the apk
+feed downloads and any HTTPS health checks.
+
+Safety properties:
+
+- **Fail-open.** The rules use `queue ... bypass`: with the engine down the
+  packets leave unprocessed.
+- **Reversible by one flag.** `local_output '0'` + `wanguard-antidpi
+  apply` removes the chain (a table re-apply, no engine restart).
+- **Observability.** `nft list chain inet wanguard_antidpi local_out`
+  shows the live counters.
+
+Enable it only when a router-originated flow really needs the bypass (for
+example a download the router itself makes from a DPI-filtered host), and
+prefer a whitelist strategy while it is on.
+
 ## Operations
 
 - **status / diagnostics**: `wanguard-antidpi mark-status` (mihomo
