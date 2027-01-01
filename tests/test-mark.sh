@@ -1,4 +1,5 @@
 #!/bin/sh
+. "$(dirname "$0")/lib-apk.sh"
 # tests/test-mark.sh - mihomo routing-mark integration test (issue #60).
 # Runs INSIDE an OpenWrt container (network for the pinned mihomo fetch,
 # NET_ADMIN for the real SO_MARK socket path):

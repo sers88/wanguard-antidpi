@@ -1,4 +1,5 @@
 #!/bin/sh
+. "$(dirname "$0")/lib-apk.sh"
 # tests/test-profiles.sh - named strategy profiles (issue #84).
 # Runs INSIDE an OpenWrt container (no NET_ADMIN needed for the structural
 # part; the live engine scenario probes NFQUEUE first):

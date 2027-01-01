@@ -1,4 +1,5 @@
 #!/bin/sh
+. "$(dirname "$0")/lib-apk.sh"
 # tests/test-apply.sh - the idempotent apply orchestration (issue #77).
 # Runs INSIDE an OpenWrt container with --cap-add NET_ADMIN:
 #

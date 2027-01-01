@@ -1,4 +1,5 @@
 #!/bin/sh
+. "$(dirname "$0")/lib-apk.sh"
 # tests/test-policies.sh - ordered match -> action policies (issue #86).
 # Runs INSIDE an OpenWrt container (no NET_ADMIN for the structural part;
 # the live scenarios probe NFQUEUE first):

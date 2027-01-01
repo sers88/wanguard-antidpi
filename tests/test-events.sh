@@ -1,4 +1,5 @@
 #!/bin/sh
+. "$(dirname "$0")/lib-apk.sh"
 # tests/test-events.sh - the Tests & Logs events surface (#88): the
 # `events` command behind the LuCI log viewer. Runs INSIDE an OpenWrt
 # container (no NET_ADMIN - the surface is pure userspace):

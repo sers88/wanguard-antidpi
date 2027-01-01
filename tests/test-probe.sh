@@ -1,4 +1,5 @@
 #!/bin/sh
+. "$(dirname "$0")/lib-apk.sh"
 # tests/test-probe.sh - the effectiveness probe CLI (issue #129, spike-96
 # design §5.2). Runs INSIDE an OpenWrt container with --cap-add NET_ADMIN:
 #

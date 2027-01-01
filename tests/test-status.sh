@@ -1,4 +1,5 @@
 #!/bin/sh
+. "$(dirname "$0")/lib-apk.sh"
 # tests/test-status.sh - the read-only status surface behind the LuCI page
 # (issue #76). Runs INSIDE an OpenWrt container with --cap-add NET_ADMIN:
 #
