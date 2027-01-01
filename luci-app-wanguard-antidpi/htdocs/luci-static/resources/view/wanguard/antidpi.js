@@ -22,6 +22,12 @@
 'require wanguard-antidpi.core as ad';
 
 return view.extend({
+	/* every tab applies through its own Apply button (the shared pipeline);
+	 * the generic LuCI footer would be a second, confusing save path */
+	handleSaveApply: null,
+	handleSave: null,
+	handleReset: null,
+
 	load: function() {
 		/* refresh() never rejects: a dead CLI resolves into the
 		 * unavailable state instead of failing the page load */
@@ -39,11 +45,6 @@ return view.extend({
 					[ _('Strategies, targeting and traffic diagnostics') ])
 			]),
 			E('div', { 'class': 'wg-ad-actions' }, [
-				E('button', {
-					'class': 'btn cbi-button',
-					'disabled': '',
-					'title': _('Service settings arrive in a later release')
-				}, [ _('Service settings') ]),
 				/* live since #128: Profiles tab + the new-profile drawer */
 				E('button', {
 					'class': 'btn cbi-button cbi-button-action',

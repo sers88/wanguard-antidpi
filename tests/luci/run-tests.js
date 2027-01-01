@@ -1381,7 +1381,7 @@ suite('#103 sources: scope chip, honest notice, validation, staging lifecycle, t
 
 	/* -- A. scope chip + the honest overview notice -- */
 	ok('chip: scope counts the rendered source group', hchips().some((c) =>
-		c.includes('Scope mihomo DIRECT + 1 source(s)')), hchips());
+		c.includes('Covers mihomo direct traffic + 1 device group(s)')), hchips());
 	ok('overview notice names the source group count', texts().includes(
 		'Desync scope: mihomo DIRECT + 1 LAN source group(s)'), texts());
 
@@ -1512,7 +1512,7 @@ suite('#103 sources: scope chip, honest notice, validation, staging lifecycle, t
 	ad.switchTab('overview');
 	await ad.refresh(); ad.update();
 	ok('chip: plain scope without rendered groups', hchips().some((c) =>
-		c.trim() === 'Scope mihomo DIRECT'), hchips());
+		c.trim() === 'Covers mihomo direct traffic'), hchips());
 	ok('overview notice back to the mihomo-only line', texts().includes(
 		'Only mihomo DIRECT traffic is eligible'), texts());
 
@@ -1596,6 +1596,49 @@ suite('#105 sources: router-local toggle (engine.local_output), off by default, 
 	await tick(); await tick();
 	ok('no engine section: warn, no toggle', btn('Process router traffic') == null &&
 		texts().includes('The engine section is missing from the configuration - the toggle needs it.'));
+});
+suite('UX: status headline, plain chips, argv disclosure, no duplicate save path', async () => {
+	SERVER = freshServer();
+	UCI = makeUci(SERVER);
+	let doc = JSON.parse(STATUS({}));
+	RPC.routes['file.exec'] = (cmd, args) => {
+		if (args[0] === 'status') return Promise.resolve({ code: 0, stdout: JSON.stringify(doc), stderr: '' });
+		if (args[0] === 'engine-cmdline')
+			return Promise.resolve({ code: 0, stdout: '/usr/bin/nfqws2\n--filter-tcp=443\n--lua-desync=multisplit\n', stderr: '' });
+		return Promise.resolve({ code: 2, stdout: '', stderr: 'unexpected' });
+	};
+	ad = loadCore();
+	v = loadView(ad);
+	await v.load();
+	const root = v.render();
+	await ad.refresh(); ad.update();
+	const head = () => flat(ad.state.chipsNode);
+	ok('healthy: headline says working', head().includes('Anti-DPI is working.'), head());
+	ok('view drops the LuCI footer', v.handleSaveApply === null && v.handleSave === null && v.handleReset === null);
+	ok('no dead Service settings button', findAll(root, (n) => n.tag === 'button' && flat(n) === 'Service settings').length === 0);
+	ok('argv behind a disclosure', findAll(ad.state.bodyNode, (n) => n.tag === 'summary' &&
+		flat(n).startsWith('Engine command line')).length === 1, texts());
+
+	doc.pending = { count: 2 };
+	await ad.refresh(); ad.update();
+	ok('pending: next step names unapplied changes', head().includes('2 change(s) are saved but not applied yet.'), head());
+	doc.pending = { count: 0 };
+
+	doc.mihomo = Object.assign({}, doc.mihomo, { state: 'absent' });
+	await ad.refresh(); ad.update();
+	ok('no mihomo link: says it gets no traffic + next step',
+		head().includes('gets no traffic') && head().includes('Sources tab'), head());
+	ok('plain chip: not linked to mihomo', hchips().includes('Not linked to mihomo'), hchips());
+
+	doc.nft = Object.assign({}, doc.nft, { table_present: false, counters: null });
+	await ad.refresh(); ad.update();
+	ok('no table: rules not loaded + apply', head().includes('its traffic rules are not loaded') &&
+		head().includes('Apply the configuration'), head());
+	ok('plain chip: traffic rules not loaded', hchips().includes('Traffic rules not loaded'), hchips());
+
+	doc.engine = Object.assign({}, doc.engine, { pid: null });
+	await ad.refresh(); ad.update();
+	ok('stopped engine wins the headline', head().includes('the engine is stopped'), head());
 });
 suite('#103 sources: budget guard on the 16th rendered group', async () => {
 	SERVER = freshServer();
@@ -2881,7 +2924,7 @@ suite('#88 tests: counters delta, debug toggle, log viewer, degradations', async
 	await tick();
 	ok('delta after tick 2: +14 packets', texts().includes('+14'), texts());
 	ok('delta after tick 2: +1999 bytes', texts().includes('+1999'), texts());
-	ok('processing chip went active', hchips().includes('Processing active'), hchips());
+	ok('processing chip went active', hchips().includes('Handling traffic'), hchips());
 	ok('debug editor survived the tick patch', btn('Turn on verbose logging') === dbgBtnBefore,
 		{ same: btn('Turn on verbose logging') === dbgBtnBefore });
 
