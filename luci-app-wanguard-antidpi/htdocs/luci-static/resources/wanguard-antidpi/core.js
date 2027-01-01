@@ -223,7 +223,11 @@ var CSS = [
 	".wg-ad-chip-warn { background:rgba(234,88,12,.12); color:#c2410c; }",
 	".wg-ad-chip-warn .wg-ad-dot { background:#ea580c; }",
 	".wg-ad-chip-muted { opacity:.6; }",
+	".wg-ad-argv summary { cursor:pointer; opacity:.75; font-size:.9em; margin:.2em 0 .5em; }",
 	".wg-ad-word { font-family:monospace; font-size:.78em; cursor:default; }",
+	".wg-ad-summary { flex-basis:100%; padding:.55em .8em; border-radius:4px; border-left:4px solid; }",
+	".wg-ad-summary-ok { border-color:#2e7d32; background:rgba(46,125,50,.08); }",
+	".wg-ad-summary-warn { border-color:#e65100; background:rgba(230,81,0,.08); }",
 	".wg-ad-degraded { font-size:.82em; opacity:.65; margin:0 0 .75em; }",
 	".wg-ad-panel { background:rgba(128,128,128,.06); border:1px solid rgba(128,128,128,.3); border-radius:6px; padding:1em; margin:0 0 .9em; }",
 	".wg-ad-panel h3 { margin:0 0 .4em; }",
@@ -396,7 +400,8 @@ function processingChip() {
 		state.prevPkts = null;
 		state.prevCounters = null;
 		return { cls: 'wg-ad-chip-warn',
-			label: (st.nft && st.nft.table_present) ? _('Processing unknown') : _('Table absent') };
+			label: (st.nft && st.nft.table_present) ? _('Traffic activity unknown') : _('Traffic rules not loaded'),
+			title: _('The nft table of the add-on is missing - apply the configuration to load it') };
 	}
 	var pkts = ((c.tcp && c.tcp.packets != null) ? c.tcp.packets : 0) +
 		((c.udp && c.udp.packets != null) ? c.udp.packets : 0);
@@ -404,8 +409,8 @@ function processingChip() {
 	state.prevPkts = pkts;
 	state.prevCounters = c;
 	return active
-		? { cls: 'wg-ad-chip-ok', label: _('Processing active') }
-		: { cls: 'wg-ad-chip-muted', label: _('Processing idle') };
+		? { cls: 'wg-ad-chip-ok', label: _('Handling traffic'), title: _('Packets went through the queue since the last refresh') }
+		: { cls: 'wg-ad-chip-muted', label: _('No traffic right now'), title: _('No packets went through the queue since the last refresh - normal when nobody opens a matching site') };
 }
 
 /* Scope mihomo DIRECT: the routing-mark integration state (#60) — the queue
@@ -428,15 +433,16 @@ function scopeChip() {
 	if (active > 0)
 		title += ((title.length) ? '; ' : '') + names.join(', ');
 	if (m.state == 'installed') {
-		var label = _('Scope mihomo DIRECT');
+		var label = _('Covers mihomo direct traffic');
 		if (active > 0)
-			label += ' + %d source(s)'.format(active);
+			label += ' + %d device group(s)'.format(active);
 		return { cls: 'wg-ad-chip-ok', label: label, title: title };
 	}
 	if (m.state == 'conflict')
-		return { cls: 'wg-ad-chip-warn', label: _('Mark conflict'),
+		return { cls: 'wg-ad-chip-warn', label: _('mihomo link conflict'),
 			title: (m.mark != null) ? 'routing-mark ' + m.mark : '' };
-	return { cls: 'wg-ad-chip-warn', label: _('Mark not installed') };
+	return { cls: 'wg-ad-chip-warn', label: _('Not linked to mihomo'),
+		title: _('mihomo does not set the routing mark, so its direct traffic never reaches the queue') };
 }
 
 /* N pending change: the staged-UCI counter of the status document; null
@@ -446,8 +452,44 @@ function pendingChip() {
 	if (p.count == null)
 		return { cls: 'wg-ad-chip-muted', label: _('Pending unknown') };
 	if (p.count > 0)
-		return { cls: 'wg-ad-chip-warn', label: '%d pending change(s)'.format(p.count) };
-	return { cls: 'wg-ad-chip-muted', label: _('No pending changes') };
+		return { cls: 'wg-ad-chip-warn', label: '%d unapplied change(s)'.format(p.count) };
+	return { cls: 'wg-ad-chip-muted', label: _('All changes applied') };
+}
+
+/* the headline (UX pass): one plain sentence - is anti-DPI working - and
+ * the next step when it is not. Derived from the same status document as
+ * the chips, in the order a user would fix things. */
+function statusSummary() {
+	var st = state.status;
+	var sc = st.scope;
+	var groups = 0;
+	if (sc != null && Array.isArray(sc.sources))
+		sc.sources.forEach(function(g) { if (g != null && g.mark != null && g.enabled) groups++; });
+	var s;
+	if (st.engine.pid == null)
+		s = { cls: 'warn', text: _('Anti-DPI is not running: the engine is stopped.'),
+			next: _('Enable and start the wanguard-antidpi service (System - Startup), then come back here.') };
+	else if (!(st.nft && st.nft.table_present))
+		s = { cls: 'warn', text: _('Anti-DPI is not working: its traffic rules are not loaded.'),
+			next: _('Apply the configuration to load them.') };
+	else if (st.mihomo.state == 'conflict')
+		s = { cls: 'warn', text: _('Anti-DPI cannot tell mihomo traffic apart: the routing mark conflicts.'),
+			next: _('Run the checks below - the Validation card names the clash.') };
+	else if (st.mihomo.state != 'installed' && groups == 0)
+		s = { cls: 'warn', text: _('Anti-DPI is running but gets no traffic: it is not linked to mihomo and no device group is set up.'),
+			next: _('Link mihomo (routing mark) or add a device group on the Sources tab.') };
+	else
+		s = { cls: 'ok', text: _('Anti-DPI is working.'), next: null };
+	var p = st.pending;
+	if (p.count != null && p.count > 0)
+		s.next = ((s.next != null) ? s.next + ' ' : '') +
+			_('%d change(s) are saved but not applied yet.').format(p.count);
+	var node = E('div', { 'class': 'wg-ad-summary wg-ad-summary-' + s.cls }, [
+		E('strong', {}, [ s.text ])
+	]);
+	if (s.next != null)
+		node.appendChild(E('span', {}, [ ' ' + s.next ]));
+	return node;
 }
 
 /* degraded map of the status document (muted hint line; the per-surface
@@ -463,7 +505,7 @@ function degradedLine() {
 		return E([]);
 	keys.sort();
 	return E('div', { 'class': 'wg-ad-degraded' }, [
-		_('Degraded surfaces: %s').format(keys.join(', '))
+		_('Some status data is unavailable: %s').format(keys.join(', '))
 	]);
 }
 
@@ -480,6 +522,7 @@ function updateChips() {
 		return;
 	}
 
+	node.appendChild(statusSummary());
 	node.appendChild(chipEl(engineChip()));
 	node.appendChild(chipEl(processingChip()));
 	node.appendChild(chipEl(scopeChip()));
@@ -558,7 +601,11 @@ function buildStrategyCard() {
 	s.words.forEach(function(w) {
 		row.appendChild(E('span', { 'class': 'wg-ad-chip wg-ad-word' }, [ w ]));
 	});
-	card.appendChild(row);
+	/* the raw argv is for diagnostics, not the first thing a user reads */
+	card.appendChild(E('details', { 'class': 'wg-ad-argv' }, [
+		E('summary', {}, [ _('Engine command line (%d words)').format(s.words.length) ]),
+		row
+	]));
 
 	var groups = parseStrategy(s.words);
 	/* named profiles (#84): when the rendered block count matches the
@@ -578,8 +625,8 @@ function buildStrategyCard() {
 		E('tr', {}, [
 			E('th', {}, [ _('Profile') ]),
 			E('th', {}, [ _('Protocols') ]),
-			E('th', {}, [ _('Words') ]),
-			E('th', {}, [ _('Policies') ])
+			E('th', {}, [ _('Settings') ]),
+			E('th', {}, [ _('Techniques') ])
 		])
 	]);
 	groups.forEach(function(p, i) {
@@ -2132,8 +2179,8 @@ function buildValidationCard() {
 
 	var table = E('table', { 'class': 'wg-ad-table' });
 	table.appendChild(checkRow(_('Configuration syntax'), ck('config'), det('config')));
-	table.appendChild(checkRow(_('Scope table (nft)'), ck('nft'), det('nft')));
-	table.appendChild(checkRow(_('routing-mark'), ck('mark'), det('mark')));
+	table.appendChild(checkRow(_('Traffic rules (nft)'), ck('nft'), det('nft')));
+	table.appendChild(checkRow(_('Link to mihomo (routing mark)'), ck('mark'), det('mark')));
 	table.appendChild(checkRow(_('Engine running'), ck('engine'), det('engine')));
 	table.appendChild(checkRow(_('Hostlist'), ck('hostlist'), hostlistDetail(c != null ? c.hostlist : null)));
 	var tc = tunnelCheck();
@@ -2152,7 +2199,7 @@ function buildValidationCard() {
 			title: cw.join('\n') }));
 
 	if (state.checkDoc == null && state.checkError == null)
-		card.appendChild(E('p', { 'class': 'wg-ad-hint' }, [ _('Not run yet.') ]));
+		card.appendChild(E('p', { 'class': 'wg-ad-hint' }, [ _('Not run yet. Press Run checks to test the setup; the dashes fill in with the results.') ]));
 
 	card.appendChild(E('div', { 'class': 'wg-ad-actions' }, [
 		E('button', {
