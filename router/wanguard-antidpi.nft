@@ -47,6 +47,13 @@
 #   leave unprocessed instead of dropping
 # - IPv4 only (the `ip daddr` expressions make IPv6 packets skip the rules):
 #   the reference stand routes no IPv6; revisit with the hostlist phase
+#
+# Router-local opt-in (issue #105, spike #95 phase E): engine.local_output=1
+# renders the local-chain token as chain local_out (hook output priority 101) that
+# queues the router's OWN tcp/udp 443 (apk, curl, wget, ...). mihomo's
+# egress is excluded there (it carries 0x10000000 and is already handled by
+# egress), so no packet is queued twice. Default 0 renders nothing and the
+# table stays byte-identical to the golden.
 table inet wanguard_antidpi
 delete table inet wanguard_antidpi
 table inet wanguard_antidpi {
@@ -94,4 +101,4 @@ table inet wanguard_antidpi {
 		counter \
 		queue num @QNUM@ bypass
 @SOURCE_RULES@	}
-}
+@LOCAL_CHAIN@}

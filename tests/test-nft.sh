@@ -71,6 +71,13 @@ source_packets() {
 		| sed -n '3p'
 }
 
+local_packets() {
+	# tcp rule counter of the router-local chain (issue #105)
+	nft list chain inet $TABLE local_out 2>/dev/null \
+		| sed -n 's/.*counter packets \([0-9]*\) bytes [0-9]* queue.*/\1/p' \
+		| head -n 1
+}
+
 proxied_code() {
 	# `|| true` on purpose: curl rc must not trip set -e (AGENTS gotcha) -
 	# failures surface as http_code 000 and fail the assert with a message.
@@ -114,7 +121,7 @@ case "$r1" in
 	*"priority -401"*"notrack"*) ;;
 	*) fail "no predefrag notrack chain in the render (issue #68)" ;;
 esac
-
+case "$r1" in *"type filter hook output priority 101"*) fail "local_out rendered with engine.local_output unset (issue #105 default must be off)" ;; esac
 # ---- kernel probe (NFQUEUE support) ----
 LIVE=1
 nft add table inet devprobe61 2>/dev/null || LIVE=0
@@ -314,5 +321,57 @@ uci commit wanguard-antidpi
 [ "$(nft list chain inet $TABLE egress | grep -c 'queue flags bypass to 300')" = "2" ] \
 	|| fail "source cleanup did not restore the golden table"
 echo "SOURCE-SCOPE-OK (in-scope direct traffic ticks the source counter, out-of-scope stays flat, mihomo counters flat, golden restored)"
+
+# ---- [8] router-local opt-in (issue #105, spike #95 phase E) ----
+# engine.local_output=1 renders chain local_out (hook output 101): the
+# router's own unmarked tcp/443 ticks its counter; mihomo's marked egress is
+# excluded there (it stays on the egress chain). Engine down = bypass, the
+# fetch must still succeed (fail-open).
+echo "== [8] router-local opt-in"
+uci set wanguard-antidpi.engine.local_output='1'
+uci commit wanguard-antidpi
+r8=$("$CLI" nft-render)
+printf '%s\n' "$r8" | grep -qE '@[A-Z_]+@' && fail "unsubstituted placeholder in the local_output render"
+[ "$(printf '%s\n' "$r8" | grep -c 'queue num 300 bypass')" = "4" ] || fail "local_output render: expected 4 queue rules"
+"$CLI" nft-apply >/dev/null
+nft list chain inet $TABLE local_out | grep -q 'hook output priority 101' || fail "local_out chain not applied at output/101"
+l1=$(local_packets)
+code=$(direct_code)
+[ "$code" = "200" ] || fail "direct fetch failed with local_output on and the engine down (bypass broken): $code"
+sleep 1
+l2=$(local_packets)
+[ "$l2" -gt "$l1" ] || fail "router-local fetch did not tick the local_out counter ($l1 -> $l2)"
+cat > "$CONF" <<'EOF'
+mixed-port: 17890
+routing-mark: 268435456
+mode: rule
+log-level: warning
+rules:
+  - MATCH,DIRECT
+EOF
+mihomo -f "$CONF" -d /usr/share/mihomo >/tmp/mihomo.log 2>&1 &
+M_PID=$!
+i=0
+while [ $i -lt 30 ]; do
+	netstat -lnt 2>/dev/null | grep -q ":$MPORT " && break
+	i=$((i + 1))
+	sleep 1
+done
+l3=$(local_packets)
+t3=$(tcp_packets)
+code=$(proxied_code)
+[ "$code" = "200" ] || fail "marked mihomo fetch failed with local_output on: $code"
+sleep 1
+[ "$(tcp_packets)" -gt "$t3" ] || fail "marked mihomo egress no longer ticks the egress counter"
+[ "$(local_packets)" = "$l3" ] || fail "marked mihomo egress leaked into local_out (double queue)"
+nft -s list table inet $TABLE > /tmp/nft-lo-before.txt
+"$CLI" nft-apply >/dev/null
+nft -s list table inet $TABLE > /tmp/nft-lo-after.txt
+cmp -s /tmp/nft-lo-before.txt /tmp/nft-lo-after.txt || fail "re-apply with local_output changed the ruleset"
+uci set wanguard-antidpi.engine.local_output='0'
+uci commit wanguard-antidpi
+"$CLI" nft-apply >/dev/null
+nft list chain inet $TABLE local_out >/dev/null 2>&1 && fail "local_out survived local_output=0"
+echo "LOCAL-OUTPUT-OK (router-local fetch ticks local_out, marked mihomo stays on egress only, bypass fail-open, off restores the golden)"
 
 echo "NFT-TEST-OK ($MIHOMO_VERSION)"

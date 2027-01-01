@@ -211,6 +211,7 @@ function load_config() {
 		fwmark: (s.fwmark == null) ? '0x40000000' : s.fwmark,
 		user: (s.user == null) ? 'daemon' : s.user,
 		debug: (s.debug == null) ? '0' : s.debug,
+		local_output: (s.local_output == '1'), // issue #105 opt-in, default off
 		opt: (type(s.nfqws2_opt) == 'array') ? s.nfqws2_opt : []
 	};
 	// qnum is substituted into the nft ruleset and into shell commands - keep
@@ -1215,6 +1216,27 @@ function cmd_engine_cmdline() {
 		print(a[i] + '\n');
 }
 
+function local_chain() {
+	// issue #105: router-originated traffic into the same queue (opt-in).
+	// Same guards as `egress` (engine anti-loop fwmark, proxy endpoints,
+	// local destinations, first packets only) plus the mihomo mark EXCLUDED:
+	// mihomo's own egress is queued by `egress` in postrouting. Carries
+	// @FWMARK@/@QNUM@ - substituted before the value replacements.
+	let rule = function(l4, pk) {
+		return '\t\tmeta mark & ' + MARK_HEX + ' == 0 \\\n' +
+			'\t\tmeta mark & @FWMARK@ == 0 \\\n' +
+			'\t\tip daddr != @proxy_servers \\\n' +
+			'\t\tip daddr != @local_v4 \\\n' +
+			'\t\t' + l4 + ' dport 443 ct original packets 1-' + pk + ' \\\n' +
+			'\t\tcounter \\\n' +
+			'\t\tqueue num @QNUM@ bypass\n';
+	};
+	return '\tchain local_out {\n' +
+		'\t\ttype filter hook output priority 101; policy accept;\n' +
+		rule('tcp', 20) + rule('udp', 5) +
+		'\t}\n';
+}
+
 function render_nft() {
 	// substitutions (issue #61): @QNUM@ queue number, @FWMARK@ the desync
 	// anti-loop mark (must equal the engine's --fwmark), @PROXY_ELEMENTS@
@@ -1236,6 +1258,7 @@ function render_nft() {
 		elsline += ((i > 0) ? ', ' : '') + els[i];
 	let r = replace(tpl, /@SOURCE_SETS@/g, (sc != null) ? sc.sets : '');
 	r = replace(r, /@SOURCE_RULES@/g, (sc != null) ? sc.rules : '');
+	r = replace(r, /@LOCAL_CHAIN@/g, c.local_output ? local_chain() : '');
 	r = replace(r, /@QNUM@/g, c.qnum);
 	r = replace(r, /@FWMARK@/g, c.fwmark);
 	r = replace(r, /@PROXY_ELEMENTS@/g, (length(els) > 0) ? '\t\telements = { ' + elsline + ' }\n' : '');

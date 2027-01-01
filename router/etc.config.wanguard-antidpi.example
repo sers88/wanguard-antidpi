@@ -21,6 +21,14 @@ config engine 'engine'
 	# nfqws2`). For blockcheck sessions only - do not leave enabled.
 	option debug '0'
 
+	# 1 = also desynchronize the ROUTER'S OWN traffic (issue #105): tcp/udp
+	# 443 originated on the router (apk, curl, wget, ...) enters the same
+	# queue and the same policies as mihomo's egress. The engine only touches
+	# connections the strategy matches (hostlist/whitelist), so with a
+	# whitelist strategy unlisted hosts are untouched. Read README
+	# 'Router-local traffic' before enabling. Default 0 = off.
+	option local_output '0'
+
 	# Desync strategy: ONE ARGV WORD per list item; '--new' starts the next
 	# profile set (upstream NFQWS2_OPT convention). Each list item is passed
 	# to nfqws2 verbatim (no shell word splitting). Empty = graceful no-op:
