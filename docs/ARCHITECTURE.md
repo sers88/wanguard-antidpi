@@ -20,7 +20,7 @@ This mirrors the wanguard core, which completed its full ucode migration
 (v1.1.0; evidence: `docs/spike-ucode/VERDICT.md` in the wanguard repo) and
 retired sh from its package. Porting traps documented there apply here too
 (`export function` broken in the ucode 2026.01.16 module compiler - trailing
-`export{}` instead; `popen close` exit-code form; ucode children spawn via
+`export{}` instead; `popen close()` exit-code form; ucode children spawn via
 /bin/sh so PATH stubs keep working in tests; uci stays real on /etc/config).
 
 UCI layout (`/etc/config/wanguard-antidpi`, section `engine`):
@@ -205,10 +205,10 @@ Update algorithm (`tunnel-update`):
    exclusion); per-host failures are tolerated when at least one host
    answers
 6. UCI list written only when it really changed (sorted, deduped; native
-   `uci.cursor.set` with array value + save/commit; empty result ->
+   `uci.cursor().set` with array value + save/commit; empty result ->
    option deleted; verify-after-write, because ucode uci failures are
    silent; a deleted tunnel section is recreated through the `uci` CLI
-   binary - the ucode `cursor.add` of this build cannot create NAMED
+   binary - the ucode `cursor.add()` of this build cannot create NAMED
    sections)
 7. the table is re-applied only when the set changed AND the table
    currently lives (no-table guard: a cron run against a stopped service
@@ -274,13 +274,13 @@ Render algorithm (`whitelist-refresh`):
 
 1. validate every UCI domain (strict hostname check - the file is
    engine-parsed, render-injection safety; a character scan, not a regex:
-   ucode `match` costs ~3 ms per call); `enabled=1` with no domain
+   ucode `match()` costs ~3 ms per call); `enabled=1` with no domain
    and no network anywhere dies loudly (a half-enabled config must not
    silently fall back to blanket desync - see the empty-file fact below)
 2. merge UCI + accepted file sources, dedupe + sort, one host per line,
    single trailing LF
 3. atomic swap: write `<file>.tmp` -> verify-after-write (ucode write
-   failures are silent) -> chmod 644 -> `rename` over the target. The
+   failures are silent) -> chmod 644 -> `rename()` over the target. The
    engine re-reads lists while they change, and an in-place write is
    observed half-done (: 59k/69k/81k/95k of 100k lines loaded from
    one write); after the rename it sees the old or the new list, never a
@@ -533,7 +533,7 @@ sub-tabs - Overview / Profiles / Policies / Domain lists / Sources /
 Tunnel protection / Tests & Logs. The browser never touches nft, logread
 or the engine process: every router fact comes from the CLI surfaces, and
 the core's only innerHTML payloads are static strings from its own tables
-(CLI-derived fields ride `E` text nodes). The Sources tab is the
+(CLI-derived fields ride `E()` text nodes). The Sources tab is the
 staged editor over the forward-source scope (3.6): per-group panels with
 read-only auto marks from the status document, the same strict
 IPv4/CIDR validation as the tunnel pins (the valid_addr_entry mirror),
@@ -559,8 +559,8 @@ The placeholder package keeps a DISTINCT view path on purpose - two apk
 packages cannot claim the same /www file. Standalone (core + this
 package, no luci-app-wanguard): the replicated parent provides the WAN
 Guard menu, and the ACL switch is not cosmetic - the dispatcher gates
-EVERY node carrying `depends.acl` in a separate `apply_tree_acls` pass
-by the session's access groups (`check_depends` during tree building
+EVERY node carrying `depends.acl` in a separate `apply_tree_acls()` pass
+by the session's access groups (`check_depends()` during tree building
 only evaluates fs/uci depends). A parent pinned to the foreign
 `luci-app-wanguard` group would hide the whole subtree in standalone
 mode, because that ACL group only exists when luci-app-wanguard is
@@ -620,9 +620,9 @@ client-side through the uci client (add/set/delete/move scoped to the
 `wanguard-antidpi` config); nothing reaches the router until the pending
 bar (or a tab's Apply card) runs the pipeline
 
-    uci.save  ->  uci.apply(5)  ->  wanguard-antidpi apply --json
+    uci.save()  ->  uci.apply(5)  ->  wanguard-antidpi apply --json
 
-`uci.save` is REQUIRED before the CLI call: the CLI renders committed
+`uci.save()` is REQUIRED before the CLI call: the CLI renders committed
 config only - a staged `/tmp/.uci` delta is invisible to the ucode
 cursor (container-verified). `uci.apply(5)` is the luci-app-wanguard
 idiom (rollback window + client-driven confirm). Discard = rpcd
@@ -633,7 +633,7 @@ per line, whitespace never stages) - invalid input is rejected before
 staging, so the render-loud-fail contracts are unreachable
 from the UI. A busy tick skips the poll rebuild entirely (an in-flight
 apply must not race its own rebuild); after a config-change cycle the
-next update rebuilds the open editor tab once (its after-config render
+next update() rebuilds the open editor tab once (its after-config render
 would otherwise run on the stale status document).
 
 Apply badges are honest per field: edits that change the engine argv

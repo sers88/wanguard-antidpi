@@ -13,7 +13,7 @@ workflow on the ref: `gh workflow run feed.yml --ref <branch>`; the
 publish job stays gated behind the tag check and never touches the live
 feed from a branch run.
 
-## View tests (LuCI pages, issue #89)
+## View tests (LuCI pages)
 
 `tests/luci/run-tests.js` (plain `node`, no router, no LuCI) evaluates the
 REAL page code - the shared core module and the view from the package -
@@ -53,7 +53,7 @@ faithful to the real page:
 4. **Docs**: the tab row + behavior in the README, the contract in
    `docs/ARCHITECTURE.md` section 7.
 
-## Cross-package contracts (issue #98)
+## Cross-package contracts
 
 Four packages ship from two repositories with two version lines:
 `wanguard` + `luci-app-wanguard` (one `vX.Y.Z` tag in
