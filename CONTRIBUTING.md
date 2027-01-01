@@ -13,7 +13,7 @@ workflow on the ref: `gh workflow run feed.yml --ref <branch>`; the
 publish job stays gated behind the tag check and never touches the live
 feed from a branch run.
 
-## View tests (LuCI pages, issue #89)
+## View tests (LuCI pages)
 
 `tests/luci/run-tests.js` (plain `node`, no router, no LuCI) evaluates the
 REAL page code - the shared core module and the view from the package -
@@ -28,10 +28,10 @@ faithful to the real page:
   apply-cycle timing (the page rebuilds editor tabs from the fresh
   document after each apply);
 - the `uci` stub mirrors the LuCI client semantics the editors rely on:
-  staged creates/changes/deletes/reorders, `save()` flush, `apply()`
+  staged creates/changes/deletes/reorders, `save` flush, `apply`
   commit, plus per-suite instrumentation (`_saves`, `_applyCalls`,
   an `_applyImpl` hook for rollback scenarios);
-- the `E()` stub skips `null`/`false` children exactly like the real
+- the `E` stub skips `null`/`false` children exactly like the real
   LuCI dom (views rely on it);
 - suites find buttons by EXACT rendered text and re-query the DOM after
   every action - re-renders replace the nodes.
@@ -53,7 +53,7 @@ faithful to the real page:
 4. **Docs**: the tab row + behavior in the README, the contract in
    `docs/ARCHITECTURE.md` section 7.
 
-## Cross-package contracts (issue #98)
+## Cross-package contracts
 
 Four packages ship from two repositories with two version lines:
 `wanguard` + `luci-app-wanguard` (one `vX.Y.Z` tag in
