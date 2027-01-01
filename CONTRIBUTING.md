@@ -28,10 +28,10 @@ faithful to the real page:
   apply-cycle timing (the page rebuilds editor tabs from the fresh
   document after each apply);
 - the `uci` stub mirrors the LuCI client semantics the editors rely on:
-  staged creates/changes/deletes/reorders, `save` flush, `apply`
+  staged creates/changes/deletes/reorders, `save()` flush, `apply()`
   commit, plus per-suite instrumentation (`_saves`, `_applyCalls`,
   an `_applyImpl` hook for rollback scenarios);
-- the `E` stub skips `null`/`false` children exactly like the real
+- the `E()` stub skips `null`/`false` children exactly like the real
   LuCI dom (views rely on it);
 - suites find buttons by EXACT rendered text and re-query the DOM after
   every action - re-renders replace the nodes.
