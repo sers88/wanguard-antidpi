@@ -4596,7 +4596,8 @@ function presetWordsFromCore(src, id) {
 
 suite('#127 strategy library: catalog <-> core.js <-> README byte-exact sync', async () => {
 	const cat = JSON.parse(fs.readFileSync(path.join(REPO, 'router', 'strategies.json'), 'utf8'));
-	const readme = fs.readFileSync(path.join(REPO, 'README.md'), 'utf8');
+	/* the preset prose moved from README to the guide (docs refresh) */
+	const readme = fs.readFileSync(path.join(REPO, 'docs', 'GUIDE.md'), 'utf8');
 	ok('catalog schema is 1', cat.schema === 1, cat.schema);
 	const strategies = Array.isArray(cat.strategies) ? cat.strategies : [];
 	ok('catalog carries 11 entries (6 with words + 5 informational)',
@@ -4618,7 +4619,7 @@ suite('#127 strategy library: catalog <-> core.js <-> README byte-exact sync', a
 			coreWords != null && e != null && JSON.stringify(coreWords) === JSON.stringify(e.words),
 			JSON.stringify(coreWords));
 		for (const w of (e && e.words) || [])
-			ok(`README keeps the word ${w} (${id})`, readme.includes(w), w);
+			ok(`guide keeps the word ${w} (${id})`, readme.includes(w), w);
 	}
 });
 
