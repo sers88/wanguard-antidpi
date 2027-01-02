@@ -939,7 +939,7 @@ needs every matrix job green:
 
 | Slice | Script | What it proves |
 |-------|--------|----------------|
-| Install | `tests/container-smoke.sh` (local + feed modes) | `apk add` (untrusted artifact / signed feed), file layout, version stamp, conffile contract: a user-modified `/etc/config/wanguard-antidpi` survives a reinstall of the same version, the incoming default lands next to it as `.apk-new` |
+| Install | `tests/container-smoke.sh` (local + feed modes) | `apk add` (untrusted artifact / signed feed), file layout, version stamp, config contract (#165): `/etc/config/wanguard-antidpi` is user state created from `/usr/share/wanguard-antidpi/config.default` only when missing; a user-modified config survives a reinstall and no `.apk-new` appears |
 | Syntax + DRYRUN | `tests/container-smoke.sh` | `sh -n` on the init script; `nft-apply` / `nft-flush` / `mark-install` / `tunnel-update` / `cron-install` DRYRUN never touch live state (the init shim's DRYRUN paths need `rc.common` - router acceptance only) |
 | mihomo integration | `tests/test-mark.sh` | real pinned mihomo: inject -> `mihomo -t` ok -> mihomo starts with the mark; a repeated inject is a no-op; remove restores the original bytes; live REST reload both directions |
 | nft table | `tests/test-nft.sh` | apply shape (priority 101, 2 queue rules, both sets, notrack predefrag ), re-apply byte-identical, bypass with the engine down, engine queue bind, scope negatives, flush |

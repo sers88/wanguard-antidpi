@@ -71,9 +71,9 @@ done
 # install(1), and this script is smoke-tested there.
 inst() { cp "$1" "$2"; chmod "$3" "$2"; }
 
-pkg() { # pkg <name> <description> <depends> <stage-dir> <arch>
-	name="$1"; desc="$2"; deps="$3"; stage="$4"; parch="$5"
-	"$APK" mkpkg -F "$stage" \
+pkg() { # pkg <name> <description> <depends> <stage-dir> <arch> [mkpkg args...]
+	name="$1"; desc="$2"; deps="$3"; stage="$4"; parch="$5"; shift 5
+	"$APK" mkpkg -F "$stage" "$@" \
 		-I "name:$name" \
 		-I "version:$VER" \
 		-I "arch:$parch" \
@@ -89,7 +89,7 @@ pkg() { # pkg <name> <description> <depends> <stage-dir> <arch>
 
 # ---- wanguard-antidpi (core) ----
 W="$work/wanguard-antidpi"
-mkdir -p "$W/usr/bin" "$W/usr/share/wanguard-antidpi/lua" "$W/etc/config" "$W/etc/init.d"
+mkdir -p "$W/usr/bin" "$W/usr/share/wanguard-antidpi/lua" "$W/etc/init.d"
 # file domain sources (#136): the package owns the directory (0755), the
 # user drops *.list files (0644) - apk keeps user files under /etc
 mkdir -p "$W/etc/wanguard-antidpi/lists.d"
@@ -106,10 +106,10 @@ inst "$ROOT/router/wanguard-antidpi.nft" "$W/usr/share/wanguard-antidpi/wanguard
 # package, never user state; the CLI `presets` command lints + serves it
 inst "$ROOT/router/strategies.json" "$W/usr/share/wanguard-antidpi/strategies.json" 644
 inst "$ROOT/router/init.d/wanguard-antidpi" "$W/etc/init.d/wanguard-antidpi" 755
-# UCI config template shipped as the live conffile: apk protects /etc, so a
-# user-modified config survives upgrades (new default arrives as
-# wanguard-antidpi.apk-new next to it)
-inst "$ROOT/router/etc.config.wanguard-antidpi.example" "$W/etc/config/wanguard-antidpi" 644
+# UCI config default (#165): package data under /usr/share - /etc/config is
+# user state, created from this default by post-install only when missing
+# (shipping it as a conffile left a .apk-new on every upgrade)
+inst "$ROOT/router/etc.config.wanguard-antidpi.example" "$W/usr/share/wanguard-antidpi/config.default" 644
 # build stamp: the CI install test asserts it equals the package version
 # (and the CLI reports it); later phases surface it in status.
 printf '%s\n' "$VER" > "$W/usr/share/wanguard-antidpi/version"
@@ -124,7 +124,10 @@ DEPS="kmod-nft-queue kmod-nfnetlink-queue nftables ucode ucode-mod-fs ucode-mod-
 if [ "$MODE" != "luci" ]; then
 pkg wanguard-antidpi \
 	"Anti-DPI add-on for OpenWrt: nfqws2 (zapret2) engine scoped to mihomo DIRECT egress" \
-	"$DEPS" "$W" "$ARCH"
+	"$DEPS" "$W" "$ARCH" \
+	--script "pre-upgrade:$ROOT/apk/scripts/pre-upgrade.sh" \
+	--script "post-install:$ROOT/apk/scripts/post-install.sh" \
+	--script "post-upgrade:$ROOT/apk/scripts/post-install.sh"
 fi
 
 # ---- luci-app-wanguard-antidpi (issues #78/#80) ----

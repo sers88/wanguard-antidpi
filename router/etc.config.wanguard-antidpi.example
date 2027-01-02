@@ -1,8 +1,9 @@
 # /etc/config/wanguard-antidpi - UCI config, source of truth (issue #67).
 # Read by the ucode CLI via the native uci bindings; unknown/missing options
 # fall back to the published defaults (docs/ARCHITECTURE.md).
-# apk protects /etc: user edits survive upgrades - the new default arrives
-# as /etc/config/wanguard-antidpi.apk-new next to it.
+# User state, not a package file (#165): the package ships this default as
+# /usr/share/wanguard-antidpi/config.default and creates /etc/config from it
+# only when missing - upgrades never touch your edits.
 
 config engine 'engine'
 
