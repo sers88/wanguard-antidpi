@@ -380,7 +380,7 @@ grep -qF "profilesLibraryEntry" "$CORE" \
 	|| fail "the library picker lost the entry lookup (cards + tier-0 fallback) (#128)"
 grep -qF "profilesNewFromHeader" "$CORE" \
 	|| fail "the header + New profile button lost its navigation path (#128)"
-! grep -qF "+ New profile" "$VIEW" \
+! grep -qF "profilesNewFromHeader" "$VIEW" \
 	|| fail "the header + New profile button is back - Profiles owns it (#160)"
 grep -qF "Library unavailable - update the package" "$CORE" \
 	|| fail "the library degradation hint is gone (#128)"
