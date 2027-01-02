@@ -986,7 +986,7 @@ suite('#82 domains: validation, staging lifecycle, mode flip, guards', async () 
 	ad.switchTab('domains');
 	await tick(); await tick();
 	ok('mode card: blanket active by default', texts().includes('Blanket mode'));
-	ok('legacy panel: label + legacy badge', texts().includes('Legacy list'));
+	ok('catch-all panel: label + badge (#169, was Legacy list)', texts().includes('Catch-all domains') && !texts().includes('Legacy list'));
 	ok('named list panel: label from option name', texts().includes('Video domains'));
 	ok('named list: count badge', texts().includes('2 domain(s)'));
 	ok('policies column: em dash (no policies yet)', texts().includes('Used by policies') && texts().includes('—'));
@@ -1083,7 +1083,7 @@ suite('#82 domains: validation, staging lifecycle, mode flip, guards', async () 
 	click(findButton(ad.state.bodyNode, 'Create list'));
 	await tick();
 	const vdPanels = findAll(ad.state.bodyNode, (n) => n.attrs && n.attrs.class === 'wg-ad-panel' &&
-		flat(n).includes('Video domains') && !flat(n).includes('Legacy list')).length;
+		flat(n).includes('Video domains') && !flat(n).includes('Catch-all domains')).length;
 	ok('new list panel appears with the label', vdPanels >= 1, vdPanels);
 	ok('slug section id staged (list_video_domains)', UCI.get('wanguard-antidpi', 'list_video_domains') != null,
 		Object.keys(UCI.state.creates['wanguard-antidpi'] || {}));
