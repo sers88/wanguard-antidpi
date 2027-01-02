@@ -191,6 +191,11 @@ expect 'live: antidpi' \
 echo "LIVE-MENU-OK"
 
 echo "== [8] page scaffold + all seven tabs (issues #80-#88, #103)"
+# #168: what the tabs DO (CLI argv, uci verbs, rpcd revert scope, the
+# user-facing captions, the export file) is asserted on behavior by the view
+# suite - tests/luci/run-tests.js, CONTRACT ledger at the end of the run.
+# This container stage keeps only what needs the real LuCI/OpenWrt side:
+# file layout + modes, the module loader contract, menu/ACL, the catalog CLI.
 VIEW=/www/luci-static/resources/view/wanguard/antidpi.js
 CORE=/www/luci-static/resources/wanguard-antidpi/core.js
 CLI=/usr/bin/wanguard-antidpi
@@ -206,29 +211,8 @@ grep -qF "'require rpc'" "$CORE" || fail "core module lost the rpc dependency"
 grep -qF "'require uci'" "$CORE" || fail "core module lost the uci dependency (pending bar)"
 grep -qF "'require ui'" "$CORE" || fail "core module lost the ui dependency (notifications)"
 grep -qF "'/usr/bin/wanguard-antidpi'" "$CORE" || fail "core module lost the CLI path"
-grep -qF "'status', '--json'" "$CORE" \
-	|| fail "core module must exec status --json (the #76 surface)"
 grep -qF "L.Class.extend" "$CORE" \
 	|| fail "core module must yield a LuCI class (module loader contract)"
-for tab in overview profiles policies domains sources tunnel tests; do
-	grep -qF "'$tab'" "$CORE" || fail "tab '$tab' missing from the core tab table"
-done
-# the #81 overview: the on-demand surfaces and the bar's verbs are pinned
-# structurally - the strategy words come from engine-cmdline, validation
-# from apply --check --json, Review & Apply drives the #77 apply, Discard
-# reverts the staged UCI of THIS config only (rpcd uci revert)
-grep -qF "'engine-cmdline'" "$CORE" \
-	|| fail "overview strategy words must come from engine-cmdline"
-grep -qF "'apply', '--check', '--json'" "$CORE" \
-	|| fail "validation must run apply --check --json (the #77 preflight)"
-grep -qF "'apply', '--json'" "$CORE" \
-	|| fail "Review & Apply must run the #77 apply"
-grep -qF "method: 'revert'" "$CORE" \
-	|| fail "Discard must go through rpcd uci revert (config-scoped)"
-grep -qF "'wanguard-antidpi'" "$CORE" \
-	|| fail "uci verbs must target the wanguard-antidpi config only"
-grep -qF "uci.apply(5)" "$CORE" \
-	|| fail "Review & Apply must commit staged UCI (the CLI reads committed only)"
 # the ACL carries the bar's uci verbs (read-side badge re-query + write-side
 # revert/apply/confirm - rpcd checks method AND config against the ACL) plus
 # the #82 editor's staging grants (uci save() sends add/set/delete/order)
@@ -236,104 +220,11 @@ grep -qF '"uci": [ "get", "changes" ]' /usr/share/rpcd/acl.d/luci-app-wanguard-a
 	|| fail "ACL read class lost the uci get/changes grant"
 grep -qF '"uci": [ "add", "apply", "confirm", "delete", "order", "revert", "set" ]' /usr/share/rpcd/acl.d/luci-app-wanguard-antidpi.json \
 	|| fail "ACL write class lost the uci staging/apply grants (#82)"
-# the #82 Domain lists tab: the section type and the strict-DNS guard are
-# pinned structurally - the editor stages client-side and applies through
-# the shared save -> apply(5) -> CLI apply pipeline
-grep -qF "'domainlist'" "$CORE" \
-	|| fail "the domains tab lost the domainlist section type"
-grep -qF "domainsModel" "$CORE" \
-	|| fail "the domains tab lost its view model (legacy + named lists)"
-# the #103 Sources tab (forward-source scope, the #102 CLI mirror): the
-# section type, the view model, the strict validator reuse, the blanket-LAN
-# guard and the render entry point are pinned structurally - the editor
-# stages client-side; the application badge is table-re-render-only (the
-# engine argv stays source-free until phase D)
-grep -qF "'source'" "$CORE" \
-	|| fail "the sources tab lost the source section type"
-grep -qF "sourcesModel" "$CORE" \
-	|| fail "the sources tab lost its view model (sections + status marks)"
-grep -qF "sourcesAddNetwork" "$CORE" \
-	|| fail "the sources tab lost the network staging path"
-grep -qF "sourcesSetEnabled" "$CORE" \
-	|| fail "the sources tab lost the enable toggle path"
-grep -qF "renderSources" "$CORE" \
-	|| fail "the sources tab lost its render entry point"
-grep -qF "0.0.0.0/0 is rejected by design" "$CORE" \
-	|| fail "the sources tab lost the blanket-LAN guard (the #102 owner decision)"
-grep -qF "Group mark %s" "$CORE" \
-	|| fail "the sources tab lost the read-only auto-mark surface"
-# the #83 Tunnel protection tab: the strict address validator (the exact
-# valid_addr_entry mirror), the view model and the render entry point are
-# pinned structurally - the editor stages client-side and applies through
-# the shared save -> apply(5) -> CLI apply pipeline
-grep -qF "validAddrEntry" "$CORE" \
-	|| fail "the tunnel tab lost the strict IPv4/CIDR validator (#83)"
-grep -qF "tunnelModel" "$CORE" \
-	|| fail "the tunnel tab lost its view model (pins/hosts/status)"
-grep -qF "renderTunnel" "$CORE" \
-	|| fail "the tunnel tab lost its render entry point"
-# the #84 Profiles tab: the view model (sections + legacy shadowing), the
-# derived strategy key (the CLI profile_strategy_words mirror behind the
-# honest restart badge), the words parser (whitespace can never be staged -
-# the #61-family render contract) and the editor surfaces are pinned
-# structurally
-grep -qF "profilesModel" "$CORE" \
-	|| fail "the profiles tab lost its view model (sections + legacy)"
-grep -qF "profilesStrategyKey" "$CORE" \
-	|| fail "the profiles tab lost the derived strategy key (restart-badge detect)"
-grep -qF "profilesParseWords" "$CORE" \
-	|| fail "the profiles tab lost the one-word-per-line parser"
-grep -qF "renderProfiles" "$CORE" \
-	|| fail "the profiles tab lost its render entry point"
-grep -qF "uci.move" "$CORE" \
-	|| fail "the profiles tab lost the section reorder path (order = render order)"
-grep -qF "profile_sections" "$CORE" \
-	|| fail "the Overview card lost the named-profiles enrichment (#84 status surface)"
-# the #85 profiles page: list row (color dot / badges / policy counter),
-# the New/Edit drawer, the generic presets and the delete guard are pinned
-# structurally - plus the PRESET WORDS sync guard: tests/test-profiles.sh
-# [10] starts the engine on these exact words, so the test and the shipped
-# presets cannot drift apart silently
-grep -qF "PROFILE_PRESETS" "$CORE" \
-	|| fail "the profiles drawer lost the generic presets"
-grep -qF "PROFILE_COLORS" "$CORE" \
-	|| fail "the profiles list lost the color-dot palette (design contract)"
-grep -qF "profilesPolicyUse" "$CORE" \
-	|| fail "the profiles list lost the policy counter (#86 refs)"
-grep -qF "profilesProtoOfWords" "$CORE" \
-	|| fail "the profiles badges must derive from the words (engine truth)"
-grep -qF "profilesOpenEditor" "$CORE" \
-	|| fail "the profiles drawer lost its open path"
-grep -qF "profilesApplyPreset" "$CORE" \
-	|| fail "the profiles drawer lost the preset application"
-grep -qF "wg-ad-profrow" "$CORE" \
-	|| fail "the profiles list row lost its style hooks"
-grep -qF -- "--lua-desync=multisplit:pos=midsld" "$CORE" \
-	|| fail "the TLS preset words drifted from the engine-tested set (test-profiles [10])"
-grep -qF -- "--lua-desync=fake:repeats=2" "$CORE" \
-	|| fail "the QUIC preset words drifted from the engine-tested set (test-profiles [10])"
-# the #132 library export/import: client-side only (uci.add/set staging, no
-# new CLI, no ACL extension), the honest #64 caption, and the per-row
-# last-check chip derived from status.probe
-grep -qF "profilesExportDoc" "$CORE" \
-	|| fail "the library export lost its pure doc builder (#132)"
-grep -qF "profilesImportDoc" "$CORE" \
-	|| fail "the library import lost its pure staging consumer (#132)"
-grep -qF "uci.add('wanguard-antidpi', 'profile'" "$CORE" \
-	|| fail "the import must stage through the uci client (no direct writes)"
-grep -qF "Stays on this router - nothing is published" "$CORE" \
-	|| fail "the export/import card lost the honest #64 privacy caption"
-grep -qF "wanguard-antidpi-library.json" "$CORE" \
-	|| fail "the export lost its download filename"
-grep -qF "profilesCheckChip" "$CORE" \
-	|| fail "the profile rows lost the status.probe last-check chip (#132)"
-grep -qF "saved - not applied to the strategy" "$CORE" \
-	|| fail "the disabled profile row lost the saved/not-applied phrasing (#132)"
 # the #127 strategy library: the catalog file + `presets --json` are the
 # canonical preset source now (test-profiles [10] engine-proves EVERY word
-# entry generated straight from it). The two core.js greps above stay: the
-# drawer still ships its tier-0 copy of the two generic presets, and the
-# catalog output below is the byte-exact bridge between them
+# entry generated straight from it). The drawer's tier-0 copy of the two
+# generic presets is asserted by the view suite CONTRACT (#168); the catalog
+# output below is the byte-exact bridge between them
 [ -f /usr/share/wanguard-antidpi/strategies.json ] \
 	|| fail "the package must ship strategies.json (the #127 catalog)"
 LJSON=/tmp/luci-presets.json
@@ -369,114 +260,6 @@ grep -qF '"dup-entry"' /tmp/luci-presets.out \
 cp /tmp/luci-strategies.bak /usr/share/wanguard-antidpi/strategies.json
 "$CLI" presets >/dev/null \
 	|| fail "presets must go green again on the restored catalog"
-# the #128 library picker: the drawer pulls the catalog on demand through
-# the presets surface, degrades to the tier-0 presets + the raw editor on
-# an old CLI, and stages the note/preset metadata with the words
-grep -qF "'presets', '--json'" "$CORE" \
-	|| fail "the library picker lost the on-demand presets surface (#128)"
-grep -qF "profilesLibraryFetch" "$CORE" \
-	|| fail "the library picker lost its fetch path (#128)"
-grep -qF "profilesLibraryEntry" "$CORE" \
-	|| fail "the library picker lost the entry lookup (cards + tier-0 fallback) (#128)"
-grep -qF "profilesNewFromHeader" "$CORE" \
-	|| fail "the header + New profile button lost its navigation path (#128)"
-! grep -qF "profilesNewFromHeader" "$VIEW" \
-	|| fail "the header + New profile button is back - Profiles owns it (#160)"
-grep -qF "Library unavailable - update the package" "$CORE" \
-	|| fail "the library degradation hint is gone (#128)"
-grep -qF "Advanced: strategy words" "$CORE" \
-	|| fail "the advanced words collapse is gone (#128)"
-grep -qF "'wanguard-antidpi', sid, 'note'" "$CORE" \
-	|| fail "the note metadata staging is gone (#128)"
-grep -qF "'wanguard-antidpi', sid, 'preset'" "$CORE" \
-	|| fail "the preset bookmark staging is gone (#128)"
-grep -qF "Open profiles" "$CORE" \
-	|| fail "the Overview strategy card lost the Open profiles affordance (#85)"
-# the #87 policies page: table (priority/match/strategy/state/menu), the
-# drawer with ref validation, the honest restart/reload badges, the drag
-# reorder with the up/down fallback - all pinned structurally
-grep -qF "policiesModel" "$CORE" \
-	|| fail "the policies tab lost its model"
-grep -qF "policiesArgvKey" "$CORE" \
-	|| fail "the policies apply badge lost the argv-key mirror (restart detect)"
-grep -qF "renderPolicies" "$CORE" \
-	|| fail "the policies tab lost its render path"
-grep -qF "policiesOpenEditor" "$CORE" \
-	|| fail "the policies drawer lost its open path"
-grep -qF "policiesValidateDraft" "$CORE" \
-	|| fail "the policies drawer lost the pre-staging ref validation (issue criterion)"
-grep -qF "POLICY_ACTIONS" "$CORE" \
-	|| fail "the policy action enum is gone"
-grep -qF "'policy'" "$CORE" \
-	|| fail "the policies tab must read config policy sections"
-grep -qF "engine.policies" "$CORE" \
-	|| fail "the policies table must surface the committed render count from status"
-grep -qF "'draggable'" "$CORE" \
-	|| fail "the policies table lost the drag-priority rows"
-grep -qF "wg-ad-rowmenu" "$CORE" \
-	|| fail "the policies row menu lost its style hook"
-grep -qF "Only mihomo DIRECT traffic is eligible" "$CORE" \
-	|| fail "the policies tab lost the standing notice"
-grep -qF "A device group targets the policy at one source group forward traffic" "$CORE" \
-	|| fail "the policies tab lost the device-group foot-note (#104)"
-grep -qF "Group targeted - apply restarts the engine" "$CORE" \
-	|| fail "the drawer lost the device-group restart badge (#104)"
-grep -qF -- "--filter-mark" "$CORE" \
-	|| fail "the policies tab lost the --filter-mark surface (#104)"
-grep -qF "Domain list edits apply via reload - live connections stay up" "$CORE" \
-	|| fail "the apply card lost the honest reload chip"
-grep -qF "Referenced by %d policy(s) - unlink them first." "$CORE" \
-	|| fail "the domains tab lost the policy-ref delete guard (#87)"
-# the #88 tests & logs tab: counters with the per-tick delta, the
-# validation reuse, the debug toggle and the log viewer (CLI-side bound)
-grep -qF "renderTests" "$CORE" \
-	|| fail "the tests & logs tab lost its render path"
-grep -qF "testsUpdateCounters" "$CORE" \
-	|| fail "the counters card lost its per-tick patch (log snapshot must survive)"
-grep -qF "LOG_FILTERS" "$CORE" \
-	|| fail "the log viewer lost its filter options"
-grep -qF "'events', '--json'" "$CORE" \
-	|| fail "the log viewer must fetch through the events --json CLI surface (#88)"
-grep -qF "copyFallback" "$CORE" \
-	|| fail "the copy button lost the execCommand degradation (the router's http:// LuCI)"
-grep -qF "Turn on verbose logging" "$CORE" \
-	|| fail "the debug toggle lost its entry point"
-grep -qF "rides the engine argv - apply restarts the engine" "$CORE" \
-	|| fail "the debug flip lost the honest restart badge"
-grep -qF "Diagnostic surface, not a resting state" "$CORE" \
-	|| fail "the debug card lost the turn-it-off warning (#88)"
-grep -qF "logread is unavailable on this system" "$CORE" \
-	|| fail "the log viewer lost the honest degraded card"
-grep -qF "Strategy effectiveness" "$CORE" \
-	|| fail "the Strategy effectiveness validation row must stay (issue #130)"
-grep -qF "Not tested - run a domain check" "$CORE" \
-	|| fail "the idle effectiveness row must point at the check (issue #130)"
-grep -qF "Not tested for the current strategy" "$CORE" \
-	|| fail "the stale-strategy effectiveness state must stay (issue #130)"
-grep -qF "Not testable on this device" "$CORE" \
-	|| fail "the not-testable effectiveness state must stay (issue #130)"
-grep -qF "Check a domain" "$CORE" \
-	|| fail "the domain check card lost its entry point (issue #130)"
-grep -qF "'probe', 'report', '--json'" "$CORE" \
-	|| fail "the check progress must poll through probe report --json (issue #130)"
-grep -qF "poll.remove" "$CORE" \
-	|| fail "the fast probe poll must remove itself when the job ends (issue #130)"
-grep -qF "strategy_warnings" "$CORE" \
-	|| fail "the Strategy warnings chip lost its status surface (issue #130)"
-grep -qF "'probe', 'start'" "$CORE" \
-	|| fail "the check card must start through the probe start CLI (issue #130)"
-grep -qF "What doesn't work?" "$CORE" \
-	|| fail "the fix wizard lost its entry point (issue #131)"
-grep -qF "WIZARD_SYMPTOMS" "$CORE" \
-	|| fail "the fix wizard symptom catalog must stay (issue #131)"
-grep -qF "'explain', domain, '--json'" "$CORE" \
-	|| fail "the fix wizard triage must read the coverage precheck (issue #131)"
-grep -qF "wizardFixApply" "$CORE" \
-	|| fail "the wizard candidate fix must stage through the uci verbs (issue #131)"
-grep -qF "wizardAdoptLegacy" "$CORE" \
-	|| fail "the legacy-mode adopt step (F2) must stay (issue #131)"
-grep -qF "probeStartCall" "$CORE" \
-	|| fail "the check card and the wizard must share one probe-start path (issue #131)"
 echo "VIEW-OK"
 
 echo "== [9] apk del removes the real tab, keeps the simulated luci-app-wanguard + core"

@@ -93,12 +93,87 @@ if (!String.prototype.format) {
 	};
 }
 
+/* #168 contract ledger: every rpc call (object.method + args), every uci
+ * client verb and every string that reaches a DOM node (text + attribute
+ * values) across the WHOLE suite. The final CONTRACT scenario asserts the
+ * LuCI <-> CLI/rpcd contract and the user-facing captions on what the views
+ * actually did - it replaces the source greps of tests/test-luci.sh. */
+const LEDGER = { rpc: [], uci: [], text: new Set(), pollRemoved: 0 };
+/* the contract the old test-luci.sh greps guarded, now asserted on behavior.
+ * exec: argv the views really sent to the CLI (prefix match); text: a
+ * caption that really reached the DOM (substring of any rendered string). */
+const CONTRACT = {
+	exec: [
+		[ [ 'status', '--json' ], 'the views must read status --json (the #76 surface)' ],
+		[ [ 'engine-cmdline' ], 'the Overview strategy words must come from engine-cmdline' ],
+		[ [ 'apply', '--check', '--json' ], 'validation must run apply --check --json (the #77 preflight)' ],
+		[ [ 'apply', '--json' ], 'Review & Apply must run the #77 apply' ],
+		[ [ 'presets', '--json' ], 'the library picker must fetch presets --json on demand (#128)' ],
+		[ [ 'events', '--json' ], 'the log viewer must fetch through events --json (#88)' ],
+		[ [ 'probe', 'start' ], 'the check card must start through probe start (#130)' ],
+		[ [ 'probe', 'report', '--json' ], 'the check progress must poll probe report --json (#130)' ],
+		[ [ 'explain' ], 'the fix wizard triage must read the explain coverage precheck (#131)' ]
+	],
+	text: [
+		[ 'Only mihomo DIRECT traffic is eligible', 'the standing scope notice' ],
+		[ 'Stays on this router - nothing is published', 'the export/import privacy caption (#64)' ],
+		[ 'saved - not applied to the strategy', 'the disabled profile row phrasing (#132)' ],
+		[ 'Library unavailable - update the package', 'the library degradation hint (#128)' ],
+		[ 'Advanced: strategy words', 'the advanced words collapse (#128)' ],
+		[ 'Open profiles', 'the Overview Open profiles affordance (#85)' ],
+		[ 'A device group targets the policy at one source group forward traffic', 'the policies device-group foot-note (#104)' ],
+		[ 'Group targeted - apply restarts the engine', 'the drawer device-group restart badge (#104)' ],
+		[ '--filter-mark', 'the policies --filter-mark surface (#104)' ],
+		[ 'Domain list edits apply via reload - live connections stay up', 'the honest reload chip' ],
+		[ 'unlink them first', 'the domains policy-ref delete guard (#87)' ],
+		[ 'Turn on verbose logging', 'the debug toggle' ],
+		[ 'rides the engine argv - apply restarts the engine', 'the debug flip restart badge' ],
+		[ 'Diagnostic surface, not a resting state', 'the debug turn-it-off warning (#88)' ],
+		[ 'logread is unavailable on this system', 'the log viewer degraded card' ],
+		[ 'Strategy effectiveness', 'the Strategy effectiveness row (#130)' ],
+		[ 'Not tested - run a domain check', 'the idle effectiveness state (#130)' ],
+		[ 'Not tested for the current strategy', 'the stale-strategy effectiveness state (#130)' ],
+		[ 'Not testable on this device', 'the not-testable effectiveness state (#130)' ],
+		[ 'Check a domain', 'the domain check card (#130)' ],
+		[ "What doesn't work?", 'the fix wizard entry point (#131)' ],
+		[ 'Group mark', 'the sources read-only auto-mark surface' ],
+		[ '0.0.0.0/0 is rejected by design', 'the blanket-LAN guard (#102)' ],
+		[ '--lua-desync=multisplit:pos=midsld', 'the TLS preset words (engine-tested set, test-profiles [10])' ],
+		[ '--lua-desync=fake:repeats=2', 'the QUIC preset words (engine-tested set, test-profiles [10])' ],
+		[ 'wg-ad-profrow', 'the profiles row style hook' ],
+		[ 'wg-ad-rowmenu', 'the policies row menu style hook' ]
+	]
+};
+function contractLedgerCheck() {
+	const AD = '/usr/bin/wanguard-antidpi';
+	const execs = LEDGER.rpc.filter((r) => r[0] === 'file.exec' && r[1] === AD).map((r) => r[2] || []);
+	const sentPrefix = (want) => execs.some((a) => want.every((w, i) => a[i] === w));
+	CONTRACT.exec.forEach((c) => ok('CONTRACT exec ' + c[0].join(' ') + ' - ' + c[1], sentPrefix(c[0])));
+	const foreign = LEDGER.rpc.filter((r) => r[0] === 'file.exec' && r[1] !== AD).map((r) => r[1]);
+	ok('CONTRACT exec only the wanguard-antidpi CLI', foreign.length === 0, [ ...new Set(foreign) ]);
+	const reverts = LEDGER.rpc.filter((r) => r[0] === 'uci.revert').map((r) => r[1]);
+	ok('CONTRACT Discard = rpcd uci revert of OUR config', reverts.length > 0 && reverts.every((c) => c === 'wanguard-antidpi'), reverts);
+	const confs = LEDGER.uci.filter((u) => u[0] !== 'apply').map((u) => u[1]);
+	ok('CONTRACT uci verbs target the wanguard-antidpi config only', confs.length > 0 && confs.every((c) => c === 'wanguard-antidpi'), [ ...new Set(confs) ]);
+	const seen = (verb, pred) => LEDGER.uci.some((u) => u[0] === verb && pred(u));
+	ok('CONTRACT Review & Apply commits via uci.apply(5)', seen('apply', (u) => u[1] === 5));
+	ok('CONTRACT import stages profiles through uci.add', seen('add', (u) => u[2] === 'profile'));
+	ok('CONTRACT profile reorder goes through uci.move', seen('move', () => true));
+	ok('CONTRACT note metadata staged', seen('set', (u) => u[3] === 'note'));
+	ok('CONTRACT preset bookmark staged', seen('set', (u) => u[3] === 'preset'));
+	[ 'domainlist', 'source', 'policy', 'profile' ].forEach((t) =>
+		ok('CONTRACT reads config ' + t + ' sections', seen('sections', (u) => u[2] === t)));
+	ok('CONTRACT the fast probe poll removes itself', LEDGER.pollRemoved > 0);
+	const all = [ ...LEDGER.text ];
+	CONTRACT.text.forEach((c) => ok('CONTRACT text "' + c[0] + '" - ' + c[1], all.some((t) => t.includes(c[0]))));
+}
+function ledgerText(v) { if (typeof v === 'string' && v.length) LEDGER.text.add(v); }
 function E(spec, attrs, children) {
 	const node = {
 		tag: '#frag', attrs: {}, style: {}, children: [], listeners: {},
 		classList: { _s: {}, add(c) { this._s[c] = 1; }, remove(c) { delete this._s[c]; }, contains(c) { return !!this._s[c]; } },
 		addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); },
-		appendChild(c) { if (c && typeof c === 'object') c.parentNode = this; this.children.push(c); return c; },
+		appendChild(c) { if (c && typeof c === 'object') c.parentNode = this; else ledgerText(c); this.children.push(c); return c; },
 		insertBefore(n) { if (n && typeof n === 'object') n.parentNode = this; this.children.push(n); return n; },
 		/* real DOM contract - the surgical error dismissal (#130) uses it */
 		removeChild(c) { this.children = this.children.filter((x) => x !== c); if (c) c.parentNode = null; return c; },
@@ -125,7 +200,7 @@ function E(spec, attrs, children) {
 	if (attrs) for (const k in attrs) {
 		if (k === 'input') node.oninput = attrs[k];
 		else if (typeof attrs[k] === 'function') node.addEventListener(k, attrs[k]);
-		else node.attrs[k] = attrs[k];
+		else { node.attrs[k] = attrs[k]; ledgerText(attrs[k]); }
 	}
 	if (children != null) {
 		if (Array.isArray(children)) children.forEach((c) => {
@@ -232,6 +307,7 @@ function makeUci(server) {
 			return s;
 		},
 		sections(conf, type) {
+			LEDGER.uci.push([ 'sections', conf, type ]);
 			const v = st.values[conf] || {};
 			const sa = [];
 			for (const sid in v) {
@@ -253,6 +329,7 @@ function makeUci(server) {
 			return sa;
 		},
 		set(conf, sid, opt, val) {
+			LEDGER.uci.push([ 'set', conf, sid, opt ]);
 			if (st.creates[conf] && st.creates[conf][sid]) {
 				if (val != null) st.creates[conf][sid][opt] = val;
 				else delete st.creates[conf][sid][opt];
@@ -264,6 +341,7 @@ function makeUci(server) {
 			st.changes[conf][sid][opt] = val;
 		},
 		add(conf, type, name) {
+			LEDGER.uci.push([ 'add', conf, type ]);
 			const sid = name || ('new' + Math.random().toString(16).slice(2, 8));
 			st.creates[conf] = st.creates[conf] || {};
 			st.creates[conf][sid] = { '.type': type, '.anonymous': !name, '.index': 1000 };
@@ -284,6 +362,7 @@ function makeUci(server) {
 			st.deletes[conf][sid] = true;
 		},
 		move(conf, sid1, sid2, after) {
+			LEDGER.uci.push([ 'move', conf, sid1 ]);
 			const sa = this.sections(conf).map((s) => s['.name']);
 			const from = sa.indexOf(sid1);
 			let to = sa.indexOf(sid2);
@@ -324,6 +403,7 @@ function makeUci(server) {
 			return uci.load(touched).then(() => touched);
 		},
 		apply(timeout) {
+			LEDGER.uci.push([ 'apply', timeout ]);
 			this._applyCalls.push(timeout);
 			if (this._applyImpl) return this._applyImpl();
 			for (const conf in server.stagedDelete) {
@@ -384,6 +464,7 @@ const RPC = {
 	declare(spec) {
 		const key = spec.object + '.' + spec.method;
 		return function(...args) {
+			LEDGER.rpc.push([ key ].concat(args));
 			const h = RPC.routes[key];
 			if (!h) return Promise.reject(new Error('no route: ' + key));
 			return Promise.resolve(h(...args));
@@ -443,7 +524,7 @@ global.FileReader = class {
 const poll = {
 	_cbs: [],
 	add(fn, interval) { poll._cbs.push(fn); poll._intervals.push([ fn, interval ]); },
-	remove(fn) { poll._cbs = poll._cbs.filter((f) => f !== fn); poll._intervals = poll._intervals.filter((p) => p[0] !== fn); },
+	remove(fn) { LEDGER.pollRemoved++; poll._cbs = poll._cbs.filter((f) => f !== fn); poll._intervals = poll._intervals.filter((p) => p[0] !== fn); },
 	_intervals: []
 };
 const Class = function() {}; Class.prototype = {};
@@ -4444,6 +4525,31 @@ suite('#132 export/import: round-trip without loss, guards, honest captions', as
 	ok('the download degrades honestly outside a browser',
 		texts().indexOf('The download did not start') >= 0, texts());
 
+	/* #168: the browser path - Blob + object URL + <a download> click; the
+	 * filename and the payload are the contract (was a source grep) */
+	const savedURL = global.URL, savedBlob = global.Blob, savedCreate = global.document.createElement;
+	let anchor = null, blobText = null;
+	global.Blob = class { constructor(parts) { blobText = parts.join(''); } };
+	global.URL = { createObjectURL() { return 'blob:wg-test'; }, revokeObjectURL() {} };
+	global.document.createElement = function(tag) {
+		const el = savedCreate.call(this, tag);
+		if (tag === 'a') { el.click = function() { el.clicked = true; }; anchor = el; }
+		return el;
+	};
+	try {
+		click(btn('Export JSON'));
+		await tick(); await tick();
+		ok('export: browser download named wanguard-antidpi-library.json',
+			anchor != null && anchor.download === 'wanguard-antidpi-library.json' && anchor.clicked === true,
+			anchor && [ anchor.download, anchor.clicked ]);
+		let doc = null;
+		try { doc = JSON.parse(blobText); } catch (e) {}
+		ok('export: the file carries the library doc (profiles array)', doc != null && Array.isArray(doc.profiles), blobText && blobText.slice(0, 80));
+	}
+	finally {
+		global.URL = savedURL; global.Blob = savedBlob; global.document.createElement = savedCreate;
+	}
+
 	/* ==== D. the round trip: export -> wipe -> import (byte-exact) ==== */
 	SERVER.committed['wanguard-antidpi'] = Object.fromEntries(
 		Object.entries(committed()).filter(([ sid, s ]) =>
@@ -4697,6 +4803,7 @@ suite('#127 strategy library: catalog <-> core.js <-> README byte-exact sync', a
 			console.log('NOT OK - suite crashed :: ' + (e && e.stack ? e.stack.split('\n').slice(0, 3).join(' | ') : e));
 		}
 	}
+	contractLedgerCheck();
 	console.log('\nVIEW-TESTS: %d pass, %d fail', pass, fail);
 	process.exit(fail ? 1 : 0);
 })().catch((e) => { console.error('VIEW-TESTS CRASH', e); process.exit(2); });
