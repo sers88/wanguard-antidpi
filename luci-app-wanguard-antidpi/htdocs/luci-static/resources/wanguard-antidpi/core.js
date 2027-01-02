@@ -48,6 +48,13 @@ var callUciRevert = rpc.declare({
 	reject: true
 });
 
+/* header mark: the WAN Guard shield with a wave cut (anti-DPI) */
+function brandMark() {
+	var s = E('span', { 'class': 'wg-ad-mark', 'aria-hidden': 'true' });
+	s.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor" width="100%" height="100%"><path d="M12 2 4 5v6.1c0 5 3.4 9.6 8 10.9 4.6-1.3 8-5.9 8-10.9V5l-8-3Zm0 2.2 6 2.25v4.65c0 3.9-2.5 7.6-6 8.8-3.5-1.2-6-4.9-6-8.8V6.45l6-2.25Z"/><path d="M7.5 11.2c1.5-1.4 3-1.4 4.5 0s3 1.4 4.5 0v2.1c-1.5 1.4-3 1.4-4.5 0s-3-1.4-4.5 0Z" opacity=".75"/></svg>';
+	return s;
+}
+
 var CLI = '/usr/bin/wanguard-antidpi';
 
 /* per-page session state (module closure; one page load = one instance) */
@@ -265,7 +272,60 @@ var CSS = [
 	".wg-ad-search { min-width:16em; }",
 	".wg-ad-log { max-height:22em; overflow:auto; font-family:monospace; font-size:.78em; white-space:pre-wrap; word-break:break-all; background:rgba(128,128,128,.08); border-radius:4px; padding:.6em; margin:.4em 0; }",
 	".wg-ad-copy { background:none; border:1px solid rgba(128,128,128,.4); border-radius:3px; cursor:pointer; font-size:.78em; padding:.05em .5em; opacity:.7; color:inherit; }",
-	".wg-ad-copy:hover { opacity:1; }"
+	".wg-ad-copy:hover { opacity:1; }",
+	"/* WAN Guard look (shared tokens with luci-app-wanguard: white rounded cards,",
+	" * #e5e7eb borders, pill chips, 8px controls, blue accent #2563eb) */",
+	".wg-ad-brand { display:flex; align-items:center; gap:.75em; }",
+	".wg-ad-mark { width:2.6em; height:2.6em; color:#2563eb; flex:0 0 auto; }",
+	".wg-ad-brand h2 { margin:0; font-size:1.6em; line-height:1.15; font-weight:700; }",
+	".wg-ad-root .wg-ad-sub { opacity:1; color:#6b7280; margin-top:.1em; }",
+	".wg-ad-root .wg-ad-head { align-items:center; margin:.2em 0 .4em; }",
+	".wg-ad-root .wg-ad-actions { padding-top:0; }",
+	".wg-ad-root .wg-ad-summary { border:1px solid; border-radius:10px; padding:.6em .9em; font-weight:500; }",
+	".wg-ad-root .wg-ad-summary-ok { border-color:rgba(34,197,94,.35); background:rgba(34,197,94,.08); color:#15803d; }",
+	".wg-ad-root .wg-ad-summary-warn { border-color:rgba(234,88,12,.35); background:rgba(234,88,12,.08); color:#c2410c; }",
+	".wg-ad-root .wg-ad-chips { margin:.1em 0 .8em; }",
+	".wg-ad-root .wg-ad-chip { border-radius:999px; padding:.2em .75em; font-size:.82em; font-weight:500; background:#f3f4f6; color:#4b5563; }",
+	".wg-ad-root .wg-ad-chip-ok { background:rgba(34,197,94,.12); color:#15803d; }",
+	".wg-ad-root .wg-ad-chip-warn { background:rgba(234,88,12,.12); color:#c2410c; }",
+	".wg-ad-root .wg-ad-panel, .wg-ad-root .wg-ad-editor { background:#fff; border:1px solid #e5e7eb; border-radius:10px;",
+	"	box-shadow:0 1px 2px rgba(16,24,40,.06); padding:14px 16px; margin:0 0 12px; }",
+	".wg-ad-root .wg-ad-editor { border-left:4px solid #2563eb; }",
+	".wg-ad-root .wg-ad-bar { border-left:4px solid #ea580c; }",
+	".wg-ad-root .wg-ad-panel h3, .wg-ad-root .wg-ad-editor h3 { font-size:1.05em; font-weight:600; margin:0 0 .6em;",
+	"	display:flex; align-items:center; gap:.5em; flex-wrap:wrap; }",
+	".wg-ad-root h3 .wg-ad-chip { font-size:.75em; }",
+	".wg-ad-root .wg-ad-hint { opacity:1; color:#6b7280; font-size:.9em; }",
+	".wg-ad-root .wg-ad-kv { font-size:.92em; padding:.3em 0; border-bottom:1px solid rgba(128,128,128,.1); margin:0; }",
+	".wg-ad-root .wg-ad-kv:last-child { border-bottom:none; }",
+	".wg-ad-root .wg-ad-kv-label { opacity:1; color:#6b7280; }",
+	".wg-ad-root .wg-ad-table { font-size:.92em; }",
+	".wg-ad-root .wg-ad-table th { opacity:.55; font-size:.88em; padding:.4em .75em; border-bottom:1px solid rgba(128,128,128,.25); white-space:nowrap; }",
+	".wg-ad-root .wg-ad-table td { padding:.5em .75em; border-bottom:1px solid rgba(128,128,128,.12); }",
+	".wg-ad-root .wg-ad-table tr:hover td { background:rgba(128,128,128,.04); }",
+	".wg-ad-root .btn.cbi-button, .wg-ad-root .cbi-button { display:inline-flex; align-items:center; gap:.4em; min-height:2.3em; box-sizing:border-box;",
+	"	padding:0 1em; border-radius:8px; border:1px solid #d1d5db; background:#fff; color:#374151; font-weight:500;",
+	"	line-height:1; box-shadow:none; text-transform:none; }",
+	".wg-ad-root .btn.cbi-button:hover:not([disabled]) { border-color:#9ca3af; background:#f9fafb; }",
+	".wg-ad-root .btn.cbi-button-action, .wg-ad-root .btn.cbi-button-apply, .wg-ad-root .btn.cbi-button-save { background:#2563eb; border-color:#2563eb; color:#fff; }",
+	".wg-ad-root .btn.cbi-button-action:hover:not([disabled]), .wg-ad-root .btn.cbi-button-apply:hover:not([disabled]), .wg-ad-root .btn.cbi-button-save:hover:not([disabled]) { background:#1d4ed8; border-color:#1d4ed8; }",
+	".wg-ad-root .btn.cbi-button-negative, .wg-ad-root .btn.cbi-button-remove, .wg-ad-root .btn.cbi-button-reset { color:#dc2626; border-color:#fecaca; background:#fff; }",
+	".wg-ad-root .btn.cbi-button[disabled] { opacity:.5; }",
+	".wg-ad-root .btn.wg-ad-modebtn-active, .wg-ad-root .wg-ad-modebtn-active { border-color:#2563eb; color:#2563eb; border-bottom-width:1px; background:rgba(37,99,235,.06); }",
+	".wg-ad-root input[type=text], .wg-ad-root input[type=search], .wg-ad-root input:not([type]), .wg-ad-root select, .wg-ad-root textarea {",
+	"	border:1px solid #d1d5db; border-radius:8px; padding:.35em .7em; min-height:2.3em; box-sizing:border-box; background:#fff; }",
+	".wg-ad-root input:focus, .wg-ad-root select:focus, .wg-ad-root textarea:focus { outline:none; border-color:#2563eb; box-shadow:0 0 0 3px rgba(37,99,235,.15); }",
+	".wg-ad-root .alert-message { border-radius:10px; box-shadow:none; text-shadow:none; }",
+	".wg-ad-root .alert-message { background:rgba(234,88,12,.08); border:1px solid rgba(234,88,12,.35); color:#9a3412; }",
+	".wg-ad-root .alert-message.error, .wg-ad-root .alert-message.danger { background:rgba(220,38,38,.07); border-color:rgba(220,38,38,.35); color:#b91c1c; }",
+	".wg-ad-root .alert-message.success { background:rgba(34,197,94,.08); border-color:rgba(34,197,94,.35); color:#15803d; }",
+	".wg-ad-root .wg-ad-log { border:1px solid #e5e7eb; border-radius:8px; background:#f8fafc; }",
+	".wg-ad-root .wg-ad-domrow { border-bottom:1px solid rgba(128,128,128,.12); padding:.3em 0; }",
+	".wg-ad-root .wg-ad-profrow { padding:.55em 0; border-top:1px solid rgba(128,128,128,.12); }",
+	":root[data-darkmode=\"true\"] .wg-ad-root .wg-ad-panel, :root[data-darkmode=\"true\"] .wg-ad-root .wg-ad-editor { background:rgba(255,255,255,.04); border-color:rgba(255,255,255,.10); box-shadow:none; }",
+	":root[data-darkmode=\"true\"] .wg-ad-root .btn.cbi-button:not(.cbi-button-action):not(.cbi-button-apply):not(.cbi-button-save), :root[data-darkmode=\"true\"] .wg-ad-root input, :root[data-darkmode=\"true\"] .wg-ad-root select, :root[data-darkmode=\"true\"] .wg-ad-root textarea { background:rgba(255,255,255,.06); border-color:rgba(255,255,255,.18); color:inherit; }",
+	":root[data-darkmode=\"true\"] .wg-ad-root .wg-ad-chip { background:rgba(255,255,255,.08); color:inherit; }",
+	":root[data-darkmode=\"true\"] .wg-ad-root .wg-ad-log { background:rgba(255,255,255,.04); border-color:rgba(255,255,255,.10); }"
 ].join('\n');
 
 /* ---------- status fetching / parsing ---------- */
@@ -6932,6 +6992,7 @@ return L.Class.extend({
 	state: state,
 	CLI: CLI,
 	CSS: CSS,
+	brandMark: brandMark,
 	TABS: TABS,
 	tabLabel: tabLabel,
 	refresh: refresh,

@@ -39,10 +39,14 @@ return view.extend({
 		 * Service settings placeholder and the live "+ New profile"
 		 * on the right */
 		var header = E('div', { 'class': 'wg-ad-head' }, [
-			E('div', {}, [
-				E('h2', { 'style': 'margin:0; display:inline' }, [ _('Anti-DPI') ]),
-				E('span', { 'class': 'wg-ad-sub' },
-					[ _('Strategies, targeting and traffic diagnostics') ])
+			/* WAN Guard look: mark + stacked title (the .wg-brand pattern) */
+			E('div', { 'class': 'wg-ad-brand' }, [
+				ad.brandMark(),
+				E('div', {}, [
+					E('h2', {}, [ _('Anti-DPI') ]),
+					E('span', { 'class': 'wg-ad-sub' },
+						[ _('Strategies, targeting and traffic diagnostics') ])
+				])
 			]),
 			E('div', { 'class': 'wg-ad-actions' }, [
 				/* live since #128: Profiles tab + the new-profile drawer */
@@ -58,7 +62,7 @@ return view.extend({
 		ad.state.bodyNode = E('div', {});
 		ad.renderBody();
 
-		var root = E([
+		var root = E('div', { 'class': 'wg-ad-root' }, [
 			E('style', { 'type': 'text/css' }, [ ad.CSS ]),
 			header,
 			ad.state.tabsNode,
