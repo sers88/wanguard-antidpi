@@ -48,13 +48,9 @@ return view.extend({
 						[ _('Strategies, targeting and traffic diagnostics') ])
 				])
 			]),
-			E('div', { 'class': 'wg-ad-actions' }, [
-				/* live since #128: Profiles tab + the new-profile drawer */
-				E('button', {
-					'class': 'btn cbi-button cbi-button-action',
-					'click': ui.createHandlerFn(null, function() { ad.profilesNewFromHeader(); })
-				}, [ '+ ' + _('New profile') ])
-			])
+			/* #160: "+ New profile" lives on the Profiles tab only (it was a
+			 * second entry point to the same drawer) */
+			E('div', { 'class': 'wg-ad-actions' }, [])
 		]);
 
 		ad.state.tabsNode = ad.buildTabbar();
