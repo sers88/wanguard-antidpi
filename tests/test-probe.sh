@@ -581,6 +581,13 @@ rjp_str 'r.results[0].verdict' | grep -qx 'not_needed' || fail "both legs ok on 
 rjp_str 'r.results[0].route.state' | grep -qx 'direct' || fail "sink.test must route DIRECT (got $(rjp_str 'r.results[0].route.state'))"
 rjp_str 'r.results[0].plain.class' | grep -qx 'ok' || fail "the plain leg must be ok on the sink"
 rjp_str 'r.results[0].desync.class' | grep -qx 'ok' || fail "the desync leg must be ok on the sink"
+# #163: the desync leg must really ride mihomo - its curl talks to the
+# mixed port, so remote_ip is the loopback proxy, never the sink itself
+# (--noproxy '*' once overrode -x and both legs went direct)
+rjp_str 'r.results[0].desync.attempts[0].remote_ip' | grep -qx '127.0.0.1' \
+	|| fail "the desync leg must connect through the mihomo mixed port (remote_ip $(rjp_str 'r.results[0].desync.attempts[0].remote_ip'))"
+rjp_str 'r.results[0].plain.attempts[0].remote_ip' | grep -qvx '127.0.0.1' \
+	|| fail "the plain leg must go direct, not through the proxy"
 grab
 PKT2=$(jp 's.nft.counters.tcp.packets')
 [ "$PKT2" -gt "$PKT1" ] 2>/dev/null || fail "the mihomo leg must tick the queue counter ($PKT1 -> $PKT2)"
