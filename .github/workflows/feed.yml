@@ -15,6 +15,10 @@ name: apk feed
 on:
   push:
     tags: ['v*']
+  # #167: the same matrix gates every PR to main, so a red check surfaces
+  # before the merge, not in the tag run (publish stays tag-only)
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
