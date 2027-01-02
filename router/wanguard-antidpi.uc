@@ -3526,8 +3526,13 @@ function probe_classify(a, leg) {
 function probe_attempt_run(host, leg, mixed, timeout) {
 	// one TLS handshake + GET, body discarded; the METRICS line + the RC
 	// line are the only contract. The plain leg pins --noproxy so a stray
-	// shell proxy env cannot turn it into a second desync leg.
-	let cmd = 'curl --noproxy \'*\' -s -o /dev/null --max-time ' + timeout +
+	// shell proxy env cannot turn it into a second desync leg. The desync
+	// leg must NOT carry it (#163): --noproxy '*' also overrides an explicit
+	// -x, so the "desync" leg silently went direct - both legs measured the
+	// plain path and every DPI-blocked domain read as no_effect. An explicit
+	// -x already wins over the proxy env on its own.
+	let cmd = 'curl' + ((leg == 'desync') ? '' : ' --noproxy \'*\'') +
+		' -s -o /dev/null --max-time ' + timeout +
 		' --connect-timeout ' + timeout +
 		((leg == 'desync') ? ' -x http://127.0.0.1:' + mixed : '') +
 		' -w \'METRICS %{http_code} %{remote_ip} %{time_connect} %{time_appconnect} %{time_total}\\n\'' +
