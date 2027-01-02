@@ -626,11 +626,11 @@ case "$out" in
 esac
 rm -rf /etc/mihomo /tmp/smoke-mihomo-orig.yaml /tmp/smoke-mihomo-conflict.yaml
 
-# ---- conffile contract (issue #63 matrix slice 1): apk3 protects /etc -
-# ---- a user-modified config must survive a reinstall of the SAME version,
-# ---- and the incoming default must land next to it as *.apk-new (verified
-# ---- empirically on the image's apk-tools 3.0.5). Runs last: the probe
-# ---- option stays in the config afterwards (the container is ephemeral).
+# ---- config contract (#63, reworked #165): /etc/config/wanguard-antidpi is
+# ---- user state, NOT a package file - post-install creates it from
+# ---- /usr/share/wanguard-antidpi/config.default only when missing, so a
+# ---- user-modified config survives a reinstall and no *.apk-new appears.
+# ---- Runs last: the probe option stays (the container is ephemeral).
 echo "== conffile: modified config survives a reinstall"
 uci set wanguard-antidpi.engine.conffile_probe='1'
 uci commit wanguard-antidpi
@@ -644,11 +644,15 @@ feed)
 esac
 [ "$(uci -q get wanguard-antidpi.engine.conffile_probe)" = "1" ] \
 	|| fail "conffile: user modification did not survive the reinstall"
-[ -f /etc/config/wanguard-antidpi.apk-new ] \
-	|| fail "conffile: incoming default did not land as *.apk-new"
+[ ! -f /etc/config/wanguard-antidpi.apk-new ] \
+	|| fail "conffile: a *.apk-new appeared - the config is user state now (#165)"
+[ -f /usr/share/wanguard-antidpi/config.default ] \
+	|| fail "conffile: packaged default /usr/share/wanguard-antidpi/config.default missing"
+! apk info -L wanguard-antidpi 2>/dev/null | grep -q '^etc/config/' \
+	|| fail "conffile: the package still owns /etc/config (#165)"
 grep -q conffile_probe /etc/config/wanguard-antidpi \
 	|| fail "conffile: probe option lost from the config file"
-echo "CONFFILE-OK (modification survived, default next to it as .apk-new)"
+echo "CONFFILE-OK (modification survived, no .apk-new, package does not own /etc/config)"
 
 # ---- smoke set: CLI determinism (bootstrap contract, kept from #56) ----
 out1=$("$CLI")
