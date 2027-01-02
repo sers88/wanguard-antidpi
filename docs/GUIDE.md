@@ -414,7 +414,12 @@ notes from tuning this add-on:
 
 By default the add-on desyncs **every** queued target (blanket mode). The
 whitelist flips the model: desync is applied **only to the listed hosts** -
-SNI-based, subdomains auto-apply, so CDN address rotation is irrelevant:
+SNI-based, subdomains auto-apply, so CDN address rotation is irrelevant.
+
+`whitelist.domains` is not a legacy leftover: it is the **catch-all
+profile's scope** (shown as *Catch-all domains* in LuCI). The engine
+hostlist = `whitelist.domains` plus every domain list; policies match
+their own lists first, the catch-all then desyncs the rest of the hostlist.
 
 ```sh
 uci set wanguard-antidpi.whitelist=whitelist

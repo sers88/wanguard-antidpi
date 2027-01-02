@@ -2661,7 +2661,9 @@ function domainsModel() {
 	});
 	var legacy = {
 		sid: 'whitelist',
-		label: _('Legacy list'),
+		/* #169: not legacy - whitelist.domains is the catch-all profile's
+		 * scope in Whitelist mode (merged with every list, code #125) */
+		label: _('Catch-all domains'),
 		domains: (function(v) { return (Array.isArray(v) ? v : []).slice(); })(uci.get('wanguard-antidpi', 'whitelist', 'domains')),
 		legacy: true,
 		policies: 0
@@ -2841,8 +2843,8 @@ function domainsApply() {
 function domainsListPanel(model, l) {
 	var panel = E('div', { 'class': 'wg-ad-panel' }, [
 		E('h3', {}, [ l.label, ' ',
-			(l.legacy) ? chipEl({ cls: 'wg-ad-chip-muted', label: _('legacy'),
-				title: _('Pre-domainlist storage (whitelist.domains) - kept for compatibility') }) : E([]),
+			(l.legacy) ? chipEl({ cls: 'wg-ad-chip-muted', label: _('catch-all'),
+				title: _('whitelist.domains - in Whitelist mode the catch-all profile desyncs these hosts plus every list below; policies match their own lists first') }) : E([]),
 			' ',
 			chipEl({ cls: 'wg-ad-chip-muted', label: '%d domain(s)'.format(l.domains.length) })
 		])
