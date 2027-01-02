@@ -624,7 +624,7 @@ suite('#80/#81 overview: strategy, tunnel, validation, pending bar', async () =>
 
 	/* -- overview skeleton -- */
 	ok('notice: only mihomo DIRECT eligible', texts().includes('Only mihomo DIRECT traffic is eligible'));
-	ok('overview cards: strategy/tunnel/validation', ['Current strategy', 'Tunnel protection', 'Validation']
+	ok('overview cards: strategy/tunnel/checks summary (#160)', ['Current strategy', 'Tunnel protection', 'Checks']
 		.every((t) => texts().includes(t)));
 
 	/* -- strategy card -- */
@@ -648,7 +648,8 @@ suite('#80/#81 overview: strategy, tunnel, validation, pending bar', async () =>
 	/* -- tunnel card -- */
 	ok('tunnel: Protected badge (hosts + entries + cron)', findByClass(ad.state.bodyNode, 'wg-ad-chip-ok') != null &&
 		texts().includes('Protected'));
-	ok('tunnel: hostname shown', texts().includes('tunnel.example'));
+	/* #160: hostnames + mode are the Tunnel tab's header, not the Overview's */
+	ok('tunnel: compact on the Overview (no hostnames)', !texts().includes('tunnel.example'));
 	ok('tunnel: refresh line with cron active', texts().includes('every 6 h') && texts().includes('cron active'));
 	ok('tunnel: exclusions collapsed by default', !texts().includes('203.0.113.7'));
 	const reviewBtn = findButton(ad.state.bodyNode, 'Review exclusions');
@@ -664,7 +665,7 @@ suite('#80/#81 overview: strategy, tunnel, validation, pending bar', async () =>
 	ok('validation: Not run yet before the first check', texts().includes('Not run yet'));
 	ok('validation: Strategy effectiveness row (idle = Not tested)', texts().includes('Strategy effectiveness') &&
 		texts().includes('Not tested - run a domain check'));
-	ok('validation: tunnel exclusions row derived from status', texts().includes('Tunnel exclusions'));
+	ok('checks summary: the full table lives on Tests & Logs (#160)', !texts().includes('Tunnel exclusions') && texts().includes('Details in Tests & Logs'));
 	const runBtn = findButton(ad.state.bodyNode, 'Run checks');
 	ok('validation: Run checks button', runBtn != null);
 	RPC.routes['file.exec'] = (cmd, args) => {
@@ -678,10 +679,7 @@ suite('#80/#81 overview: strategy, tunnel, validation, pending bar', async () =>
 	await tick();
 	await tick();
 	ok('validation: check doc stored', ad.state.checkDoc != null && ad.state.checkDoc.ok === false);
-	ok('validation: engine row FAILED with detail', texts().includes('FAILED') &&
-		texts().includes('engine not running'));
-	ok('validation: config row still ok', texts().includes('ok'));
-	ok('validation: hostlist not-consumed note', texts().includes('not consumed in this mode'));
+	ok('checks summary: failed count after the run (#160)', /\d check\(s\) failed/.test(texts()), texts());
 	ok('validation: buttons re-enabled after run', ad.state.checkBusy === false);
 
 	/* -- tick rebuild preserves interactive state -- */
@@ -691,7 +689,7 @@ suite('#80/#81 overview: strategy, tunnel, validation, pending bar', async () =>
 		return Promise.resolve({ code: 2, stdout: '', stderr: 'unexpected' });
 	};
 	await ad.refresh(); ad.update();
-	ok('tick: check results survive the rebuild', texts().includes('engine not running'));
+	ok('tick: check results survive the rebuild', /\d check\(s\) failed/.test(texts()));
 	click(findButton(ad.state.bodyNode, 'Review exclusions'));
 	await ad.refresh(); ad.update();
 	ok('tick: exclusions panel stays open across ticks', texts().includes('203.0.113.7'));
@@ -3146,8 +3144,12 @@ suite('#128 library picker: header, cards, filters, Use, note/preset, advanced, 
 	await ad.refresh(); ad.update();
 
 	/* ==== A. the header button: Profiles + the drawer in one click ==== */
-	const newBtn = findAll(header, (n) => n.tag === 'button' && flat(n) === '+ New profile')[0];
-	ok('header + New profile is live (no disabled attr)', newBtn != null && newBtn.attrs.disabled === undefined, newBtn && newBtn.attrs);
+	/* #160: the header entry point is gone - the Profiles tab owns New profile */
+	ok('no header + New profile (#160)', findAll(header, (n) => n.tag === 'button' && flat(n) === '+ New profile').length === 0);
+	ad.switchTab('profiles');
+	await tick(); await tick();
+	const newBtn = btn('New profile');
+	ok('Profiles New profile is live (no disabled attr)', newBtn != null && newBtn.attrs.disabled === undefined, newBtn && newBtn.attrs);
 	click(newBtn);
 	await tick(); await tick();
 	ok('header click lands on Profiles', ad.state.activeTab === 'profiles', ad.state.activeTab);

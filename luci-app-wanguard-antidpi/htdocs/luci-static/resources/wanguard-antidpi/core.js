@@ -322,6 +322,11 @@ var CSS = [
 	".wg-ad-root .wg-ad-log { border:1px solid #e5e7eb; border-radius:8px; background:#f8fafc; }",
 	".wg-ad-root .wg-ad-domrow { border-bottom:1px solid rgba(128,128,128,.12); padding:.3em 0; }",
 	".wg-ad-root .wg-ad-profrow { padding:.55em 0; border-top:1px solid rgba(128,128,128,.12); }",
+	"/* #160: a clean Apply card is one muted line, the buttons return with edits */",
+	".wg-ad-root .wg-ad-panel:has(.wg-ad-clean) { padding:8px 16px; }",
+	".wg-ad-root .wg-ad-panel:has(.wg-ad-clean) h3 { display:none; }",
+	".wg-ad-root .wg-ad-panel:has(.wg-ad-clean) .wg-ad-actions { display:none; }",
+	".wg-ad-root .wg-ad-clean { margin:0; }",
 	":root[data-darkmode=\"true\"] .wg-ad-root .wg-ad-panel, :root[data-darkmode=\"true\"] .wg-ad-root .wg-ad-editor { background:rgba(255,255,255,.04); border-color:rgba(255,255,255,.10); box-shadow:none; }",
 	":root[data-darkmode=\"true\"] .wg-ad-root .btn.cbi-button:not(.cbi-button-action):not(.cbi-button-apply):not(.cbi-button-save), :root[data-darkmode=\"true\"] .wg-ad-root input, :root[data-darkmode=\"true\"] .wg-ad-root select, :root[data-darkmode=\"true\"] .wg-ad-root textarea { background:rgba(255,255,255,.06); border-color:rgba(255,255,255,.18); color:inherit; }",
 	":root[data-darkmode=\"true\"] .wg-ad-root .wg-ad-chip { background:rgba(255,255,255,.08); color:inherit; }",
@@ -589,7 +594,10 @@ function updateChips() {
 		return;
 	}
 
-	node.appendChild(statusSummary());
+	/* #160: the sentence headline belongs to the Overview; the other tabs
+	 * keep the compact chips row (same facts, no second banner) */
+	if (state.activeTab == 'overview')
+		node.appendChild(statusSummary());
 	node.appendChild(chipEl(engineChip()));
 	node.appendChild(chipEl(processingChip()));
 	node.appendChild(chipEl(scopeChip()));
@@ -764,7 +772,7 @@ function buildExclusionsPanel(t) {
 	return table;
 }
 
-function buildTunnelCard() {
+function buildTunnelCard(compact) {
 	var t = state.status.tunnel;
 	var card = E('div', { 'class': 'wg-ad-panel' }, [
 		E('h3', {}, [ _('Tunnel protection') ])
@@ -792,8 +800,12 @@ function buildTunnelCard() {
 		badge = chipEl({ cls: 'wg-ad-chip-warn', label: _('Unprotected') });
 
 	card.appendChild(badge);
-	card.appendChild(kvRow(_('Hostname(s)'), [ hosts || _('—') ]));
-	card.appendChild(kvRow(_('Mode'), [ _('Static pins + auto-resolved addresses') ]));
+	/* #160: the Overview shows the verdict + counts; hostnames and the mode
+	 * are the Tunnel protection tab's own header */
+	if (!compact) {
+		card.appendChild(kvRow(_('Hostname(s)'), [ hosts || _('—') ]));
+		card.appendChild(kvRow(_('Mode'), [ _('Static pins + auto-resolved addresses') ]));
+	}
 
 	var refreshTxt = (t.update_interval_h != null)
 		? _('every %d h').format(t.update_interval_h) : _('unknown');
@@ -2252,6 +2264,49 @@ function hostlistDetail(h) {
  * document, and the Strategy effectiveness row is live from the status
  * probe key (#130: not tested / helps on N of M / stale strategy / not
  * testable - the honest states, driven by the #129 probe CLI). */
+/* #160: Overview summary of the Validation surface (Tests & Logs owns the
+ * table): "N of M checks ok" after a run, the effectiveness line, and the
+ * same Run checks / fix-wizard entry points */
+function buildChecksSummaryCard() {
+	var card = E('div', { 'class': 'wg-ad-panel wg-ad-checks-summary' }, [
+		E('h3', {}, [ _('Checks') ])
+	]);
+	var c = (state.checkDoc != null) ? (state.checkDoc.checks || {}) : null;
+	var line;
+	if (state.checkBusy)
+		line = chipEl({ cls: 'wg-ad-chip-muted', label: _('Running checks…') });
+	else if (c == null)
+		line = chipEl({ cls: 'wg-ad-chip-muted', label: _('Not run yet') });
+	else {
+		var keys = Object.keys(c);
+		var okN = keys.filter(function(k) { return c[k] != null && c[k].ok === true; }).length;
+		var failN = keys.filter(function(k) { return c[k] != null && c[k].ok === false; }).length;
+		line = chipEl({ cls: failN ? 'wg-ad-chip-warn' : 'wg-ad-chip-ok',
+			label: failN ? _('%d check(s) failed').format(failN) : _('%d of %d checks ok').format(okN, keys.length) });
+	}
+	card.appendChild(line);
+	if (state.checkError != null)
+		card.appendChild(E('p', { 'class': 'wg-ad-error' }, [ _('The check run failed: %s').format(state.checkError) ]));
+	var eff = probeEffectiveness();
+	card.appendChild(kvRow(_('Strategy effectiveness'), [ eff.detail ]));
+	card.appendChild(E('div', { 'class': 'wg-ad-actions' }, [
+		E('button', {
+			'class': 'btn cbi-button',
+			'click': ui.createHandlerFn(null, runChecks),
+			'disabled': state.checkBusy ? '' : null
+		}, [ _('Run checks') ]),
+		E('button', {
+			'class': 'btn cbi-button',
+			'click': ui.createHandlerFn(null, wizardHeaderOpen)
+		}, [ _("What doesn't work?") ]),
+		E('button', {
+			'class': 'btn cbi-button',
+			'click': ui.createHandlerFn(null, function() { switchTab('tests'); })
+		}, [ _('Details in Tests & Logs') ])
+	]));
+	return card;
+}
+
 function buildValidationCard() {
 	var card = E('div', { 'class': 'wg-ad-panel' }, [
 		E('h3', {}, [ _('Validation') ])
@@ -2559,8 +2614,10 @@ function renderOverview() {
 		frag.appendChild(buildPendingBar(p));
 
 	frag.appendChild(buildStrategyCard());
-	frag.appendChild(buildTunnelCard());
-	frag.appendChild(buildValidationCard());
+	frag.appendChild(buildTunnelCard(true));
+	/* #160: the full Validation table lives on Tests & Logs; the Overview
+	 * carries the one-line result and the entry points */
+	frag.appendChild(buildChecksSummaryCard());
 
 	return frag;
 }
@@ -3188,7 +3245,7 @@ function buildDomainsView() {
 			applyCard.appendChild(E('p', { 'class': 'wg-ad-hint' }, [ _('The edits cancel out - nothing changes for the engine.') ]));
 	}
 	else {
-		applyCard.appendChild(E('p', { 'class': 'wg-ad-hint' }, [ _('No unsaved edits.') ]));
+		applyCard.appendChild(E('p', { 'class': 'wg-ad-hint wg-ad-clean' }, [ _('No unsaved edits.') ]));
 	}
 	applyCard.appendChild(E('div', { 'class': 'wg-ad-actions' }, [
 		E('button', {
@@ -3622,7 +3679,7 @@ function buildSourcesView() {
 		applyCard.appendChild(chipEl({ cls: 'wg-ad-chip-ok',
 			label: _('Applies as a table re-render - the engine is NOT restarted, live connections stay up') }));
 	else
-		applyCard.appendChild(E('p', { 'class': 'wg-ad-hint' }, [ _('No unsaved edits.') ]));
+		applyCard.appendChild(E('p', { 'class': 'wg-ad-hint wg-ad-clean' }, [ _('No unsaved edits.') ]));
 	applyCard.appendChild(E('div', { 'class': 'wg-ad-actions' }, [
 		E('button', {
 			'class': 'btn cbi-button cbi-button-action',
@@ -4037,7 +4094,7 @@ function buildTunnelView() {
 				title: _('The updater refreshes the resolved addresses first; a hostname-only edit usually re-resolves into the same table') }));
 	}
 	else {
-		applyCard.appendChild(E('p', { 'class': 'wg-ad-hint' }, [ _('No unsaved edits.') ]));
+		applyCard.appendChild(E('p', { 'class': 'wg-ad-hint wg-ad-clean' }, [ _('No unsaved edits.') ]));
 	}
 	applyCard.appendChild(E('div', { 'class': 'wg-ad-actions' }, [
 		E('button', {
@@ -5561,7 +5618,7 @@ function buildProfilesView() {
 				title: _('Name and protocol edits do not appear in the engine argv') }));
 	}
 	else {
-		applyCard.appendChild(E('p', { 'class': 'wg-ad-hint' }, [ _('No unsaved edits.') ]));
+		applyCard.appendChild(E('p', { 'class': 'wg-ad-hint wg-ad-clean' }, [ _('No unsaved edits.') ]));
 	}
 	applyCard.appendChild(E('div', { 'class': 'wg-ad-actions' }, [
 		E('button', {
@@ -6492,7 +6549,7 @@ function buildPoliciesView() {
 			title: _('SIGHUP re-reads the hostlist files without dropping the queue or connections') }));
 	}
 	else {
-		applyCard.appendChild(E('p', { 'class': 'wg-ad-hint' }, [ _('No unsaved edits.') ]));
+		applyCard.appendChild(E('p', { 'class': 'wg-ad-hint wg-ad-clean' }, [ _('No unsaved edits.') ]));
 	}
 	applyCard.appendChild(E('div', { 'class': 'wg-ad-actions' }, [
 		E('button', {
@@ -6951,6 +7008,7 @@ function switchTab(id) {
 			b.classList[b.getAttribute('data-tab') == id ? 'add' : 'remove']('wg-tab-active');
 		});
 	}
+	updateChips();   /* #160: the status headline is Overview-only */
 	renderBody();
 }
 
