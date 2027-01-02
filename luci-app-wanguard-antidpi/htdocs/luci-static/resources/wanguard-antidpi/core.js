@@ -281,6 +281,10 @@ var CSS = [
 	".wg-ad-root .wg-ad-sub { opacity:1; color:#6b7280; margin-top:.1em; }",
 	".wg-ad-root .wg-ad-head { align-items:center; margin:.2em 0 .4em; }",
 	".wg-ad-root .wg-ad-actions { padding-top:0; }",
+	/* two stacked action rows (triage + Start check) must not glue */
+	".wg-ad-root .wg-ad-actions { flex-wrap:wrap; row-gap:.5em; }",
+	".wg-ad-root .wg-ad-panel .wg-ad-actions { margin-top:.75em; }",
+	".wg-ad-root .wg-ad-actions + .wg-ad-actions { margin-top:.5em; }",
 	".wg-ad-root .wg-ad-summary { border:1px solid; border-radius:10px; padding:.6em .9em; font-weight:500; }",
 	".wg-ad-root .wg-ad-summary-ok { border-color:rgba(34,197,94,.35); background:rgba(34,197,94,.08); color:#15803d; }",
 	".wg-ad-root .wg-ad-summary-warn { border-color:rgba(234,88,12,.35); background:rgba(234,88,12,.08); color:#c2410c; }",
