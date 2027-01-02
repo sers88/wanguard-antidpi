@@ -459,15 +459,22 @@ function processingChip() {
 	if (c == null) {
 		state.prevPkts = null;
 		state.prevCounters = null;
+		state.curCounters = null;
 		return { cls: 'wg-ad-chip-warn',
 			label: (st.nft && st.nft.table_present) ? _('Traffic activity unknown') : _('Traffic rules not loaded'),
 			title: _('The nft table of the add-on is missing - apply the configuration to load it') };
 	}
 	var pkts = ((c.tcp && c.tcp.packets != null) ? c.tcp.packets : 0) +
 		((c.udp && c.udp.packets != null) ? c.udp.packets : 0);
-	var active = (state.prevPkts != null && pkts > state.prevPkts);
-	state.prevPkts = pkts;
-	state.prevCounters = c;
+	/* #154: one verdict per status document - a second render in the same
+	 * tick (chips + tab body) must not compare the document with itself */
+	if (c !== state.curCounters) {
+		state.chipActive = (state.prevPkts != null && pkts > state.prevPkts);
+		state.prevPkts = pkts;
+		state.prevCounters = state.curCounters || null;
+		state.curCounters = c;
+	}
+	var active = !!state.chipActive;
 	return active
 		? { cls: 'wg-ad-chip-ok', label: _('Handling traffic'), title: _('Packets went through the queue since the last refresh') }
 		: { cls: 'wg-ad-chip-muted', label: _('No traffic right now'), title: _('No packets went through the queue since the last refresh - normal when nobody opens a matching site') };
@@ -675,9 +682,24 @@ function buildStrategyCard() {
 	var secs = (st.engine && st.engine.profile_sections) || [];
 	var names = null;
 	if (secs.length) {
+		/* #157: the render puts one block per enabled strategy policy FIRST
+		 * (priority order, --hostlist scoped), then the catch-all chain - a
+		 * policy-only profile (enabled=0) still owns its policy's block */
+		var byId = {};
+		secs.forEach(function(p) { byId[p.id] = p; });
+		var pol = ((st.engine && st.engine.policy_sections) || []).filter(function(q) {
+			return q.enabled && (q.action || 'strategy') == 'strategy' &&
+				byId[q.profile] != null && byId[q.profile].words > 0;
+		}).sort(function(x, y) {
+			return (parseInt(x.priority, 10) || 0) - (parseInt(y.priority, 10) || 0);
+		}).map(function(q) {
+			return _('%s (policy %s)').format(byId[q.profile].name, q.name);
+		});
 		var en = secs.filter(function(p) { return p.enabled && p.words > 0; })
 			.map(function(p) { return p.name; });
-		if (en.length == groups.length)
+		if (pol.length + en.length == groups.length)
+			names = pol.concat(en);
+		else if (en.length == groups.length)
 			names = en;
 	}
 
@@ -1198,13 +1220,20 @@ function testsProbeCard(loadError) {
 			return { domain: v.domain, verdict: v.verdict, reason: null,
 				plain: null, desync: null, route: null };
 		});
+	/* #156: a finished check of an EARLIER strategy is history, not the
+	 * current verdict - say so and mute it instead of showing it as live */
+	var stale = (!running && surf.doc != null && surf.doc.strategy_current === false);
+	if (stale && results != null && results.length)
+		card.appendChild(E('div', { 'class': 'alert-message wg-ad-stale' }, [
+			E('p', {}, [ _('This result is from an earlier strategy - the strategy changed after the check. Re-run it to see the verdict for the current one.') ])
+		]));
 	if (results != null && results.length) {
 		results.forEach(function(r) {
-			card.appendChild(chipEl({ cls: probeVerdictChipCls(r.verdict),
+			card.appendChild(chipEl({ cls: stale ? 'wg-ad-chip-muted' : probeVerdictChipCls(r.verdict),
 				label: r.domain + ': ' + probeVerdictLabel(r.verdict),
 				title: r.reason || '' }));
 		});
-		var table = E('table', { 'class': 'wg-ad-table' });
+		var table = E('table', { 'class': 'wg-ad-table' + (stale ? ' wg-ad-check-muted' : '') });
 		table.appendChild(E('tr', {}, [
 			E('th', {}, [ _('Domain') ]),
 			E('th', {}, [ _('Without strategy') ]),
@@ -1231,7 +1260,7 @@ function testsProbeCard(loadError) {
 		if (!running) {
 			/* the triage actions (the verdict tells WHERE to go next) */
 			card.appendChild(E('div', { 'class': 'wg-ad-actions' }, [
-				E('button', { 'class': 'btn cbi-button',
+				E('button', { 'class': 'btn cbi-button' + (stale ? ' cbi-button-action' : ''),
 					'click': ui.createHandlerFn(null, function() {
 						testsProbeStart(probeLastDomains());
 					})
@@ -1251,9 +1280,10 @@ function testsProbeCard(loadError) {
 					'click': ui.createHandlerFn(null, function() { switchTab('profiles'); })
 				}, [ _('Try another strategy') ])
 			]));
-			card.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
-				_('The verdict is valid for the strategy that was live during the check.')
-			]));
+			if (!stale)
+				card.appendChild(E('p', { 'class': 'wg-ad-hint' }, [
+					_('The verdict is valid for the strategy that was live during the check.')
+				]));
 		}
 	}
 
@@ -4103,6 +4133,16 @@ var PROFILE_PRESETS = [
 /* how many policy sections reference this profile (the #86 ref contract:
  * `option profile <sid>`; zero while no policies exist, but the guard
  * must be live from day one so a delete can never orphan a policy) */
+/* #155: policies that actually render the profile (enabled, strategy) */
+function profilesLivePolicyUse(sid) {
+	var n = 0;
+	(uci.sections('wanguard-antidpi', 'policy') || []).forEach(function(s) {
+		if (s.profile == sid && s.enabled != '0' && (s.action || 'strategy') == 'strategy')
+			n++;
+	});
+	return n;
+}
+
 function profilesPolicyUse(sid) {
 	var n = 0;
 	(uci.sections('wanguard-antidpi', 'policy') || []).forEach(function(s) {
@@ -4145,7 +4185,8 @@ function profilesModel() {
 			color: (typeof s.color == 'string' && PROFILE_COLORS[s.color]) ? s.color : 'gray',
 			note: (typeof s.note == 'string') ? s.note : '',
 			preset: (typeof s.preset == 'string') ? s.preset : '',
-			policies: profilesPolicyUse(s['.name'])
+			policies: profilesPolicyUse(s['.name']),
+			livePolicies: profilesLivePolicyUse(s['.name'])
 		};
 	});
 	return {
@@ -5019,13 +5060,20 @@ function profilesLegacyCard(m) {
 function profilesListRow(m, p, idx) {
 	var armed = (state.profiles.deleteArm == p.sid);
 	var protoBadges = profilesProtoOfWords(p.words);
-	var row = E('div', { 'class': 'wg-ad-profrow' + (p.enabled ? '' : ' wg-ad-profrow-off') });
+	/* #155: enabled=0 only drops the profile from the catch-all chain - a
+	 * policy that references it still renders it into the engine argv, so
+	 * such a profile is live (policy-only), not a dormant library entry */
+	var policyOnly = (!p.enabled && p.livePolicies > 0);
+	var row = E('div', { 'class': 'wg-ad-profrow' + ((p.enabled || policyOnly) ? '' : ' wg-ad-profrow-off') });
 	row.appendChild(E('span', {
 		'class': 'wg-ad-dot wg-ad-dot-' + p.color,
 		'title': _('Color: %s').format(p.color)
 	}));
 	row.appendChild(E('strong', {}, [ p.name ]));
-	if (!p.enabled)
+	if (policyOnly)
+		row.appendChild(chipEl({ cls: 'wg-ad-chip-ok', label: _('policy only'),
+			title: _('Not in the catch-all chain; the engine runs it for the domains of its policies') }));
+	else if (!p.enabled)
 		row.appendChild(chipEl({ cls: 'wg-ad-chip-muted', label: _('disabled') }));
 	protoBadges.forEach(function(b) {
 		row.appendChild(chipEl({ cls: 'wg-ad-chip-muted', label: b }));
@@ -5036,7 +5084,9 @@ function profilesListRow(m, p, idx) {
 	if (typeof p.note == 'string' && p.note.length)
 		row.appendChild(E('span', { 'class': 'wg-ad-hint', 'title': p.note },
 			[ '\u201c' + p.note + '\u201d' ]));
-	if (!p.enabled)
+	if (policyOnly)
+		row.appendChild(E('span', { 'class': 'wg-ad-hint' }, [ _('runs through its policy') ]));
+	else if (!p.enabled)
 		/* the library concept (#132): a disabled profile is a saved entry,
 		 * not an applied one */
 		row.appendChild(E('span', { 'class': 'wg-ad-hint' }, [ _('saved - not applied to the strategy') ]));
@@ -6795,7 +6845,7 @@ function buildTestsView(node, loadError) {
 	 * #82 rule); the probe poll patches its holder like the card's. */
 	if (state.wizard.open) {
 		wizardBaseline();
-		var wizHost = E([]);
+		var wizHost = E('div', { 'class': 'wg-ad-wizhost' }); /* #154: not a fragment */
 		state.wizardHost = wizHost;
 		wizHost.appendChild(wizardPanel(loadError));
 		node.appendChild(wizHost);
@@ -6803,14 +6853,16 @@ function buildTestsView(node, loadError) {
 	else
 		state.wizardHost = null;
 	/* the counters holder - patched per tick (testsUpdateCounters) */
-	var countersHost = E([]);
+	/* #154: a real element - an E([]) fragment empties itself on insert, so
+	 * every per-tick patch landed in a detached fragment (deltas stayed a dash) */
+	var countersHost = E('div', { 'class': 'wg-ad-counters' });
 	state.tests.countersHost = countersHost;
 	countersHost.appendChild(testsCountersCard());
 	node.appendChild(countersHost);
 	/* the domain check card (#130): its holder is patched by the 2 s
 	 * probe poll while a job runs (the log snapshot, the debug editor
 	 * and the card's own inputs survive ticks via state) */
-	var probeHost = E([]);
+	var probeHost = E('div', { 'class': 'wg-ad-probehost' }); /* #154: not a fragment */
 	state.tests.probeHost = probeHost;
 	probeHost.appendChild(testsProbeCard(loadError));
 	node.appendChild(probeHost);
@@ -7003,6 +7055,7 @@ return L.Class.extend({
 	updateChips: updateChips,
 	renderOverview: renderOverview,
 	parseStrategy: parseStrategy,
+	buildStrategyCard: buildStrategyCard,
 	runChecks: runChecks,
 	reviewApply: reviewApply,
 	discardPending: discardPending,

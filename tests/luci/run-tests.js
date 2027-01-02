@@ -2189,6 +2189,24 @@ suite('#84/#85 profiles: drawer, presets, badges, reorder, guards', async () => 
 		offRow.attrs.class.indexOf('wg-ad-profrow-off') >= 0 &&
 		findAll(offRow, (n) => ((n.attrs || {}).class || '').indexOf('wg-ad-chip') >= 0).map(flat).map((s) => s.trim()).includes('disabled'));
 	ok('row skip hint', flat(offRow).includes('saved - not applied to the strategy'));
+	/* #155: a disabled profile that a live policy references is policy-only,
+	 * not a dormant library entry (the engine renders it for the policy) */
+	UCI.add('wanguard-antidpi', 'policy', 'pol_t155');
+	UCI.set('wanguard-antidpi', 'pol_t155', 'profile', 'prof_tcp_main');
+	UCI.set('wanguard-antidpi', 'pol_t155', 'action', 'strategy');
+	ad.renderBody();
+	await tick();
+	const poRow = rows()[0];
+	ok('#155 policy-only row is not greyed', poRow && poRow.attrs.class.indexOf('wg-ad-profrow-off') < 0, poRow && poRow.attrs.class);
+	ok('#155 policy-only chip + hint', flat(poRow).includes('policy only') && flat(poRow).includes('runs through its policy') &&
+		!flat(poRow).includes('saved - not applied'), flat(poRow));
+	UCI.set('wanguard-antidpi', 'pol_t155', 'enabled', '0');
+	ad.renderBody();
+	await tick();
+	ok('#155 a disabled policy does not make it live', flat(rows()[0]).includes('saved - not applied to the strategy'), flat(rows()[0]));
+	UCI.remove('wanguard-antidpi', 'pol_t155');
+	ad.renderBody();
+	await tick();
 	/* back on */
 	click(findAll(ad.state.bodyNode, (n) => n.tag === 'button' && flat(n) === 'Edit')[0]);
 	await tick();
@@ -2382,6 +2400,27 @@ suite('#84/#85 profiles: drawer, presets, badges, reorder, guards', async () => 
 	ad.switchTab('profiles');
 	await tick(); await tick();
 	ok('uci load failure renders the warn card', texts().includes('The configuration could not be read'));
+});
+
+/* #157: the Overview strategy table names the policy block too */
+suite('#157 strategy card names policy + catch-all blocks', async () => {
+	const ad0 = loadCore();
+	ad0.state.status = { engine: {
+		profile_sections: [
+			{ id: 'prof_canon', name: 'canon catch-all', proto: [], enabled: true, words: 6 },
+			{ id: 'prof_rt', name: 'split one', proto: [], enabled: false, words: 1 } ],
+		policy_sections: [ { id: 'pol_rt', name: 'tracker', priority: '10', action: 'strategy', profile: 'prof_rt', enabled: true } ]
+	}, nft: {} };
+	ad0.state.strategy = { error: null, words: [ '--filter-tcp=443', '--hostlist=/x/list_rt.hosts',
+		'--lua-desync=hostfakesplit:midhost=midsld', '--new', '--hostlist=/x/whitelist.hosts',
+		'--filter-tcp=443', '--lua-desync=fake:blob=fake_default_tls', '--filter-udp=443', '--lua-desync=fake:blob=fake_default_quic' ] };
+	const txt = flat(ad0.buildStrategyCard());
+	ok('#157 policy block named by profile + policy', txt.includes('split one (policy tracker)'), txt);
+	ok('#157 catch-all block named by its profile', txt.includes('canon catch-all'), txt);
+	ok('#157 no generic labels', !txt.includes('Profile 1') && !txt.includes('Default (catch-all)'), txt);
+	ad0.state.status.engine.policy_sections[0].enabled = false;
+	const txt2 = flat(ad0.buildStrategyCard());
+	ok('#157 count mismatch keeps the generic labels', txt2.includes('Profile 1'), txt2);
 });
 
 /* ==================== #86/#87: Policies ==================== */
@@ -2894,9 +2933,15 @@ suite('#88 tests: counters delta, debug toggle, log viewer, degradations', async
 	ok('counters card renders', texts().includes('Queue counters'), texts());
 	ok('table headers with delta columns', texts().includes('Packets') &&
 		texts().includes('Δ packets') && texts().includes('Bytes') && texts().includes('Δ bytes'), texts());
-	ok('first tick: deltas muted', texts().includes('Δ = between the last two polls') &&
-		!/\+\d/.test(texts()), texts());
+	/* #154: load() + the render tick = two status documents with equal
+	 * counters - the honest delta is +0 (the old aliasing showed a dash) */
+	ok('two polls, idle queue: +0 deltas', texts().includes('+0') && !/\+[1-9]/.test(texts()), texts());
 	ok('TCP/UDP rule rows', texts().includes('TCP (443) queue') && texts().includes('UDP (443) queue'), texts());
+	/* #154: per-tick holders must be real elements - a fragment empties on
+	 * insert and the patches land in a detached node (the harness DOM does
+	 * not model that, so pin the holder kind) */
+	ok('counters holder is an element', ad.state.tests.countersHost && ad.state.tests.countersHost.tag === 'div', ad.state.tests.countersHost && ad.state.tests.countersHost.tag);
+	ok('probe holder is an element', ad.state.tests.probeHost && ad.state.tests.probeHost.tag === 'div', ad.state.tests.probeHost && ad.state.tests.probeHost.tag);
 
 	ok('validation panel reused (Run checks + effectiveness row)', btn('Run checks') != null &&
 		texts().includes('Strategy effectiveness') &&
@@ -3498,6 +3543,9 @@ suite('#130 domain check: card, progress, verdict, validation line, warnings, de
 	ok('validation row stale strategy: muted + the re-run pointer',
 		effMarkCls().indexOf('wg-ad-check-muted') >= 0 &&
 		texts().includes('Not tested for the current strategy'));
+	/* #156: the check card says the result is history and mutes the verdict */
+	ok('#156 stale result banner', texts().includes('This result is from an earlier strategy'), texts());
+	ok('#156 no live-verdict hint on a stale result', !texts().includes('The verdict is valid for the strategy that was live during the check.'), texts());
 
 	/* -- I. error state: not testable on this device -- */
 	PROBE_KEY = { state: 'error', tested_at: 1700000000, verdicts: null,
